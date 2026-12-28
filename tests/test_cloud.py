@@ -1,0 +1,366 @@
+"""Synthetic Telegram data only. Exercise the browser endpoints without calling Telegram."""
+
+import asyncio
+import json
+import os
+import secrets
+import tempfile
+import unittest
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, patch
+
+import httpx
+from telethon import errors, types, utils
+
+import cloud
+import cloud_vault
+import inbox_auth as auth
+import watch_store as db
+import watch_sync
+
+DOMAIN = "mini-test.up.railway.app"
+ORIGIN = "https://" + DOMAIN
+PEER = types.PeerChannel(769)
+CID = utils.get_peer_id(PEER)
+CHAT = Obj(id=CID, entity=Obj(), name="<script>demo</script>", is_user=False)
+UID = 789
+CFG = {"chats": [CID], "ocr": [], "user": UID, "since": ""}
+
+
+class FakeClient:
+    def __init__(self):
+        self.session = Obj(save=lambda: "synthetic-session-only")
+        self.connect = AsyncMock()
+        self.disconnect = AsyncMock()
+        self.is_user_authorized = AsyncMock(return_value=False)
+        self.get_me = AsyncMock(return_value=Obj(id=UID, bot=False))
+        self.send_code_request = AsyncMock(return_value=Obj(phone_code_hash="mock"))
+        self.sign_in = AsyncMock()
+        self.qr_login = AsyncMock(return_value=Obj(url="mock-qr", wait=AsyncMock()))
+
+    async def iter_dialogs(self, **kwargs):
+        yield CHAT
+        yield Obj(id=4, name="excluded", entity=Obj(noforwards=True))
+        yield Obj(id=UID, name="self", entity=Obj())
+
+
+class CloudTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.key = secrets.token_urlsafe(42)
+        self.enterContext(
+            patch.dict(
+                os.environ,
+                {
+                    "MINI_CLOUD": "1",
+                    "RAILWAY_PUBLIC_DOMAIN": DOMAIN,
+                    "WATCH_ADMIN_KEY": self.key,
+                    "TELEGRAM_API_ID": "1234",
+                    "TELEGRAM_API_HASH": "b" * 32,
+                    "WATCH_PHONE": "",
+                },
+            )
+        )
+        for mod in [db, cloud, watch_sync, cloud_vault]:
+            for attr, value in {
+                "ROOT": self.root,
+                "CONFIG": self.root / "watch.json",
+                "STATUS": self.root / "state.json",
+                "PAUSED": self.root / "paused",
+            }.items():
+                if hasattr(mod, attr):
+                    self.enterContext(patch.object(mod, attr, value))
+        self.c = cloud.Console()
+        self.addAsyncCleanup(self.c.worker.stop, False)
+        self.addAsyncCleanup(self.c.expire)
+        self.fake = FakeClient()
+        self.enterContext(patch.object(auth, "make_client", return_value=self.fake))
+
+        @asynccontextmanager
+        async def connect(acct):
+            yield self.fake
+
+        self.enterContext(patch.object(auth, "connected", connect))
+
+        async def run():
+            await asyncio.Event().wait()
+
+        self.enterContext(patch.object(cloud, "run_service", run))
+        self.app = cloud.create_app(self.c)
+        self.web = httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app),
+            base_url=ORIGIN,
+            headers={"X-Forwarded-Proto": "https", "Origin": ORIGIN},
+        )
+        self.addAsyncCleanup(self.web.aclose)
+
+    async def post(self, action, **kw):
+        response = await self.web.post(
+            "/", data={"action": action, "csrf": self.c.csrf, **kw}
+        )
+        self.assertEqual(response.status_code, 303, response.text[:150])
+        return response
+
+    def save(self):
+        auth.save(auth.Login(123, "fake-apihash", "synthetic-session-only", UID))
+
+    async def unlock(self):
+        r = await self.post("unlock", key=self.key)
+        self.assertIn("HttpOnly", r.headers["set-cookie"])
+        self.assertIn("Secure", r.headers["set-cookie"])
+        self.assertIn("samesite=strict", r.headers["set-cookie"].lower())
+
+    async def test_deny_anonymous_bad_origin_bad_host_and_missing_csrf(self):
+        self.save()
+        self.assertEqual((await self.web.get("/daily/2025-08.csv")).status_code, 403)
+        response = await self.web.get("/")
+        self.assertIn("Unlock", response.text)
+        self.assertIn("no-store", response.headers["cache-control"])
+        for headers in (
+            {"host": "bad.example"},
+            {"x-forwarded-proto": "http"},
+            {"origin": "https://elsewhere.invalid"},
+        ):
+            self.assertEqual(
+                (
+                    await self.web.post(
+                        "/", data={"action": "unlock", "key": self.key}, headers=headers
+                    )
+                ).status_code,
+                403,
+            )
+        self.assertFalse(self.c.token)
+        await self.unlock()
+        self.assertEqual(
+            (await self.web.post("/", data={"action": "choose"})).status_code, 403
+        )
+
+    async def test_rate_limit_and_no_password_echo(self):
+        for i in range(10):
+            r = await self.web.post(
+                "/", data={"action": "unlock", "key": "incorrect-secret"}
+            )
+            self.assertNotIn("incorrect-secret", r.text)
+        self.assertEqual(
+            (
+                await self.web.post("/", data={"action": "unlock", "key": self.key})
+            ).status_code,
+            429,
+        )
+
+    async def test_phone_login_two_step_and_sealed_reopen(self):
+        os.environ["WATCH_PHONE"] = "+12025550198"
+        await self.unlock()
+        await self.post("phone")
+        self.fake.sign_in.side_effect = [
+            errors.SessionPasswordNeededError(request=None),
+            None,
+        ]
+        await self.post("code", value="fake-code")
+        self.assertEqual(self.c.auth.stage, "password")
+        await self.post("password", value="fake-pass")
+        path = cloud_vault.CloudVault().path
+        contents = path.read_bytes()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        for s in ("fake-code", "fake-pass", "synthetic-session-only", self.key):
+            self.assertNotIn(s.encode(), contents)
+        self.assertEqual(auth.load().user_id, UID)
+        with (
+            patch.dict(os.environ, {"WATCH_ADMIN_KEY": secrets.token_urlsafe(40)}),
+            self.assertRaises(cloud.SetupError),
+        ):
+            auth.load()
+
+    async def test_qr_selection_resume_lock_and_pause(self):
+        await self.unlock()
+        await self.post("qr")
+        self.assertIn("data:image/png;base64", (await self.web.get("/")).text)
+        await self.post("check")
+        self.assertEqual(auth.load().user_id, UID)
+        await self.post("choose")
+        page = (await self.web.get("/")).text
+        self.assertNotIn("excluded", page)
+        self.assertNotIn("<script>", page)
+        self.assertIn("&lt;script&gt;", page)
+        fields = {
+            "round": self.c.worker.round,
+            "days": "7",
+            "confirm": "yes",
+            "chats": str(CID),
+        }
+        await self.post("start", **fields, ocr=str(CID))
+        self.assertFalse(cloud.CONFIG.exists())
+        await self.post("start", **fields, ocr="4", permit="yes")
+        self.assertFalse(cloud.CONFIG.exists())
+        await self.post("start", **fields)
+        self.assertTrue(self.c.worker.running())
+        self.assertEqual(db.settings(UID)["chats"], [CID])
+        await self.post("lock")
+        self.assertTrue(self.c.worker.running())
+        self.assertIn("Unlock", (await self.web.get("/")).text)
+        await self.unlock()
+        await self.post("pause")
+        self.assertTrue(cloud.PAUSED.exists())
+        self.assertFalse(self.c.worker.running())
+        await self.post("resume")
+        self.assertFalse(cloud.PAUSED.exists())
+        self.assertTrue(self.c.worker.running())
+
+    async def test_protected_report_path_and_session_expiry(self):
+        self.save()
+        a = db.Archive(db.directory(UID))
+        self.addCleanup(a.close)
+        a.ingest(
+            UID,
+            CHAT,
+            types.Message(
+                id=4,
+                date=datetime(2025, 8, 1, 12, tzinfo=UTC),
+                peer_id=PEER,
+                message="HARBOR +5",
+                post=True,
+            ),
+            [],
+        )
+        a.export()
+        await self.unlock()
+        for kind in ("daily", "posts"):
+            r = await self.web.get(f"/{kind}/2025-08.csv")
+            self.assertEqual(r.status_code, 200, r.text[:100])
+            self.assertIn("HARBOR +5", r.text)
+            self.assertIn("attachment", r.headers["content-disposition"])
+        self.assertEqual((await self.web.get("/posts/watch.sqlite3")).status_code, 404)
+        self.c.expiry = 0
+        self.assertEqual((await self.web.get("/daily/2025-08.csv")).status_code, 403)
+
+    async def test_low_space_stops_without_wiping(self):
+        self.save()
+        db.write_json(db.CONFIG, CFG)
+        with (
+            patch.object(cloud.shutil, "disk_usage", return_value=Obj(free=8)),
+            self.assertRaises(cloud.SetupError),
+        ):
+            self.c.worker.start()
+        self.assertEqual(db.settings(UID), CFG)
+
+    async def test_crash_retries_and_bad_session_pauses(self):
+        self.save()
+        db.write_json(db.CONFIG, CFG)
+        run = AsyncMock(
+            side_effect=[ConnectionError(), cloud.SetupError("authorization changed")]
+        )
+        with (
+            patch.object(cloud, "run_service", run),
+            patch.object(asyncio, "sleep", AsyncMock()),
+        ):
+            await self.c.worker.supervise()
+        self.assertEqual(run.await_count, 2)
+        self.assertTrue(cloud.PAUSED.exists())
+        self.assertEqual(json.loads(db.STATUS.read_text())["state"], "paused")
+
+    async def test_fail_closed_without_volume(self):
+        with self.assertRaises(cloud.SetupError):
+            async with self.app.router.lifespan_context(self.app):
+                self.fail("started without persistent volume")
+
+    async def test_bot_http_to_ocr_duplicate_and_report(self):
+        import io
+
+        from PIL import Image, ImageDraw, ImageFont
+
+        import bot_watch
+
+        os.environ["WATCH_BOT_TOKEN"] = "123456:" + secrets.token_urlsafe(34)
+        photo = Image.new("RGB", (860, 195), "white")
+        ImageDraw.Draw(photo).text(
+            (15, 40), "OVER 212.5", fill="black", font=ImageFont.load_default(70)
+        )
+        buf = io.BytesIO()
+        photo.save(buf, format="JPEG")
+        calls = []
+        update = {
+            "update_id": 30,
+            "channel_post": {
+                "chat": {"id": CID, "title": "Demo", "type": "channel"},
+                "date": 1754056800,
+                "message_id": 65,
+                "photo": [
+                    {
+                        "width": 860,
+                        "height": 195,
+                        "file_size": len(buf.getvalue()),
+                        "file_id": "temporary-reference",
+                        "file_unique_id": "file-demo",
+                    }
+                ],
+            },
+        }
+
+        async def respond(request):
+            op = request.url.path.split("/")[-1]
+            calls.append(op)
+            if op == "getUpdates":
+                return httpx.Response(200, json={"ok": True, "result": [update]})
+            if op == "getFile":
+                return httpx.Response(
+                    200, json={"ok": True, "result": {"file_path": "photos/demo.jpg"}}
+                )
+            self.assertEqual(op, "demo.jpg")
+            return httpx.Response(200, content=buf.getvalue())
+
+        self.enterContext(patch.object(bot_watch, "STATUS", self.root / "bot-state"))
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            bot = bot_watch.Bot(client)
+            archive = db.Archive(bot.root)
+            self.addCleanup(archive.close)
+            cfg = {"user": bot.uid, "chats": [CID], "ocr": [CID], "since": ""}
+            events = await bot.poll(0)
+            await bot.process(events, archive, cfg)
+            await bot.process(events, archive, cfg)
+            self.assertEqual(archive.counts(), {"read": 1})
+            self.assertIn("212.5", archive.current(CID, 65)["photo_text"])
+            self.assertEqual(calls, ["getUpdates", "getFile", "demo.jpg"])
+            self.assertEqual(json.loads(bot.offset.read_text())["next"], 31)
+            await self.unlock()
+            r = await self.web.get("/daily/2025-08.csv")
+            self.assertIn("212.5", r.text)
+            events[0]["channel_post"]["has_protected_content"] = True
+            await bot.process(events, archive, cfg)
+            self.assertEqual(archive.current(CID, 65)["state"], "removed")
+            self.assertNotIn("212.5", (await self.web.get("/daily/2025-08.csv")).text)
+
+    async def test_bot_selection_and_excluded_chat(self):
+        import bot_watch
+
+        os.environ["WATCH_BOT_TOKEN"] = "123456:" + secrets.token_urlsafe(34)
+        await self.unlock()
+        r = await self.web.get("/")
+        self.assertNotIn("Revoke Telegram session", r.text)
+        self.assertIn("Telegram Bot API", r.text)
+        with patch.object(bot_watch, "discover", return_value={CID: "Test source"}):
+            await self.post("choose")
+        r = await self.web.get("/")
+        self.assertNotIn("Days of history", r.text)
+        self.assertIn("new messages only", r.text)
+        self.enterContext(patch.object(bot_watch, "STATUS", self.root / "bot-state"))
+        bot = bot_watch.Bot(None)
+        a = db.Archive(bot.root)
+        self.addCleanup(a.close)
+        event = {
+            "update_id": 29,
+            "message": {
+                "chat": {"id": 755, "type": "private", "first_name": "Peer"},
+                "text": "not selected",
+                "date": 1754056800,
+                "message_id": 50,
+            },
+        }
+        await bot.process([event], a, CFG)
+        self.assertEqual(a.counts(), {})
+        with self.assertRaises(cloud.SetupError):
+            await bot.call("sendMessage")

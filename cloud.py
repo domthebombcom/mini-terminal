@@ -1,0 +1,557 @@
+"""Single-user Railway entry point. This module never imports the legacy web catalog."""
+
+import asyncio
+import base64
+import fcntl
+import io
+import json
+import logging
+import os
+import re
+import secrets
+import shutil
+import time
+from collections import deque
+from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs
+
+import qrcode
+import uvicorn
+from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.requests import Request
+from starlette.responses import FileResponse, PlainTextResponse, RedirectResponse
+from starlette.routing import Route
+from telethon import errors
+
+import bot_watch
+import cloud_view as ui
+import inbox_auth as auth
+from cloud_vault import CloudVault, admin_secret
+from inbox import SECURITY_CHAT, SetupError, dialogs, failure
+from watch_ocr import check_engine
+from watch_store import (
+    CONFIG,
+    ROOT,
+    STATUS,
+    Archive,
+    directory,
+    folder,
+    now,
+    settings,
+    write_json,
+)
+from watch_sync import run_service
+
+COOKIE = "__Host-mini"
+PAUSED = ROOT / "paused"
+TTL = 1200
+MIB = 1024 * 1024
+
+
+def bot_mode():
+    return bool(os.getenv("WATCH_BOT_TOKEN"))
+
+
+def active_account():
+    return auth.Login(0, "", "", bot_watch.identity()) if bot_mode() else auth.load()
+
+
+def signed_in():
+    return bot_mode() or CloudVault().path.exists()
+
+
+def mark(state, detail=""):
+    write_json(STATUS, {"state": state, "at": now(), "detail": detail})
+
+
+def credentials():
+    app, secret = os.getenv("TELEGRAM_API_ID", ""), os.getenv("TELEGRAM_API_HASH", "")
+    if (
+        not app.isdecimal()
+        or not 0 < int(app) < 2**31
+        or not re.fullmatch("[a-fA-F0-9]{32}", secret)
+    ):
+        raise SetupError(
+            "Set your Telegram API ID and hash in the private Railway service variables."
+        )
+    return int(app), secret
+
+
+class Authorization:
+    def __init__(self):
+        self.client = self.task = None
+        self.stage = self.image = self.code_hash = ""
+        self.deadline = self.next_start = 0
+
+    async def close(self, revoke=True):
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+        client = self.client
+        self.client = self.task = None
+        self.stage = self.image = self.code_hash = ""
+        if client:
+            try:
+                if revoke:
+                    with suppress(Exception):
+                        async with asyncio.timeout(8):
+                            if await client.is_user_authorized():
+                                await client.log_out()
+            finally:
+                await client.disconnect()
+
+    async def advance(self, action, value):
+        phone = os.getenv("WATCH_PHONE", "")
+        if action == "cancel":
+            await self.close()
+            return
+        if self.stage and time.monotonic() >= self.deadline:
+            await self.close()
+            raise SetupError("Sign-in expired. Start again.")
+        if not self.stage and action in ("phone", "qr"):
+            if time.monotonic() < self.next_start:
+                raise SetupError("Please wait a minute before another sign-in.")
+            if (bool(phone) != (action == "phone")) or (
+                phone and not re.fullmatch(r"\+[1-9][0-9]{5,14}", phone)
+            ):
+                raise SetupError(
+                    "Check your configured sign-in method and WATCH_PHONE."
+                )
+            self.client = auth.make_client(*credentials())
+            self.deadline = time.monotonic() + 240
+            self.next_start = time.monotonic() + 60
+            await self.client.connect()
+            if phone:
+                sent = await self.client.send_code_request(phone)
+                self.code_hash = sent.phone_code_hash
+                self.stage = "code"
+            else:
+                token = await self.client.qr_login()
+                self.task = asyncio.create_task(token.wait())
+                img = io.BytesIO()
+                qrcode.make(token.url).save(img, format="PNG")
+                self.image = base64.b64encode(img.getvalue()).decode("ascii")
+                self.stage = "qr"
+            return
+        try:
+            if action == "check" and self.stage == "qr":
+                if not self.task.done():
+                    return
+                await self.task
+            elif self.stage == "code" and action == "code" and value.strip():
+                await self.client.sign_in(
+                    phone=phone, code=value.strip(), phone_code_hash=self.code_hash
+                )
+            elif self.stage == "password" and action == "password" and value:
+                await self.client.sign_in(password=value)
+            else:
+                raise SetupError("Restart sign-in.")
+        except errors.SessionPasswordNeededError:
+            self.stage = "password"
+            self.image = ""
+            return
+        user = await self.client.get_me()
+        if not user or user.bot:
+            raise SetupError("Use your personal Telegram account.")
+        auth.save(auth.Login(*credentials(), self.client.session.save(), user.id))
+        await self.close(revoke=False)
+
+
+class Watcher:
+    def __init__(self):
+        self.task = None
+        self.options = {}
+        self.round = ""
+        self.owner = None
+
+    def running(self):
+        return self.task is not None and not self.task.done()
+
+    async def supervise(self):
+        delay = 10
+        while not PAUSED.exists():
+            try:
+                if bot_mode():
+                    await bot_watch.run()
+                else:
+                    await run_service()
+                raise ConnectionError()
+            except SetupError as exc:
+                write_json(PAUSED, {})
+                mark("paused", failure(exc))
+                return
+            except Exception:  # noqa: BLE001 - keep provider details out of responses and logs
+                mark(
+                    "restarting",
+                    "Retrying the worker. Check available storage and Telegram access.",
+                )
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 300)
+
+    async def stop(self, pause=True):
+        if pause:
+            write_json(PAUSED, {})
+        if self.task:
+            self.task.cancel()
+            await asyncio.gather(self.task, return_exceptions=True)
+            self.task = None
+        if pause:
+            mark("paused")
+
+    def start(self):
+        cfg = settings(active_account().user_id)
+        if self.running():
+            return
+        if shutil.disk_usage(ROOT).free < 64 * MIB:
+            raise SetupError(
+                "Too little free storage. Download reports and review storage before resuming."
+            )
+        if not cfg["chats"]:
+            raise SetupError("Choose your sources first.")
+        PAUSED.unlink(missing_ok=True)
+        mark("connecting")
+        self.task = asyncio.create_task(self.supervise())
+
+    def reset_choices(self):
+        self.options = {}
+        self.round = ""
+        self.owner = None
+
+    async def select(self, account):
+        if bot_mode():
+            choices = await bot_watch.discover(self.running())
+            if not choices:
+                raise SetupError(
+                    "Send a test message to your bot or wait for a new channel post, then choose chats again."
+                )
+            self.options = choices
+            self.owner = account.user_id
+            self.round = secrets.token_urlsafe(18)
+            return
+        async with auth.connected(account) as client:
+            choices = {
+                d.id: auth.clean(d.name or "Unnamed")
+                async for d in dialogs(client, account.user_id)
+                if d.id != SECURITY_CHAT
+                and not getattr(d.entity, "noforwards", False)
+                and not getattr(d.entity, "ttl_period", None)
+            }
+        if not choices:
+            raise SetupError("No eligible chats found.")
+        self.options = choices
+        self.owner = account.user_id
+        self.round = secrets.token_urlsafe(18)
+
+    async def configure(self, account, fields):
+        if (
+            not self.options
+            or self.owner != account.user_id
+            or fields.get("round") != [self.round]
+        ):
+            raise SetupError("Your selection expired. Choose your chats again.")
+        try:
+            chats = sorted(set(map(int, fields.get("chats", []))))
+            ocr = sorted(set(map(int, fields.get("ocr", []))))
+            days = int(fields["days"][0])
+        except (KeyError, IndexError, ValueError):
+            raise SetupError("Check chat selection and number of days.") from None
+        if (
+            not chats
+            or not set(ocr) <= set(chats) <= self.options.keys()
+            or not 0 <= days <= 100000
+        ):
+            raise SetupError(
+                "Choose at least one chat. Every OCR source must also be watched."
+            )
+        if fields.get("confirm") != ["yes"] or (
+            ocr and fields.get("permit") != ["yes"]
+        ):
+            raise SetupError("Confirm monitoring and any required OCR permission.")
+        if ocr:
+            await asyncio.to_thread(check_engine)
+        uid = account.user_id
+        since = (datetime.now(UTC) - timedelta(days=days)).isoformat() if days else ""
+        cfg = {"user": uid, "chats": chats, "ocr": ocr, "since": since}
+        await self.stop()
+        old = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
+        archive = Archive(directory(uid))
+        try:
+            if old.get("since") != since or old.get("user") != uid:
+                with archive.db:
+                    archive.db.execute("DELETE FROM cursors")
+            if not bot_mode():
+                archive.reconcile(cfg)
+            write_json(CONFIG, cfg)
+        finally:
+            archive.close()
+        self.reset_choices()
+        self.start()
+
+
+class Console:
+    def __init__(self):
+        self.lock = asyncio.Lock()
+        self.worker = Watcher()
+        self.auth = Authorization()
+        self.token = self.csrf = self.notice = ""
+        self.expiry = 0
+        self.attempts = deque(maxlen=10)
+
+    async def expire(self):
+        self.token = self.csrf = self.notice = ""
+        self.worker.reset_choices()
+        await self.auth.close()
+
+    async def timer(self):
+        while True:
+            await asyncio.sleep(10)
+            async with self.lock:
+                if self.token and time.monotonic() >= self.expiry:
+                    await self.expire()
+                elif self.auth.stage and time.monotonic() >= self.auth.deadline:
+                    await self.auth.close()
+
+    def view(self):
+        message, self.notice = self.notice, ""
+        if not signed_in():
+            body = ui.signin(
+                self.csrf,
+                self.auth.stage,
+                self.auth.image,
+                bool(os.getenv("WATCH_PHONE")),
+            )
+        else:
+            uid = active_account().user_id
+            cfg = settings(uid) if CONFIG.exists() else {}
+            if self.worker.options:
+                body = ui.choices(
+                    self.csrf, self.worker.options, cfg, self.worker.round, bot_mode()
+                )
+            else:
+                status = json.loads(STATUS.read_text()) if STATUS.exists() else {}
+                body = ui.dashboard(
+                    self.csrf,
+                    status,
+                    directory(uid),
+                    self.worker.running(),
+                    shutil.disk_usage(ROOT).free // MIB,
+                    bool(cfg),
+                    bot_mode(),
+                )
+        return ui.page(body, self.csrf, message)
+
+    async def action(self, action, fields):
+        if not signed_in():
+            try:
+                await self.auth.advance(action, fields.get("value", [""])[0])
+            except BaseException:
+                await self.auth.close()
+                raise
+            return
+        account = active_account()
+        if action == "choose":
+            await self.worker.select(account)
+        elif action == "back":
+            self.worker.reset_choices()
+        elif action == "start":
+            await self.worker.configure(account, fields)
+        elif action == "pause":
+            await self.worker.stop()
+        elif action == "resume":
+            self.worker.start()
+        elif action == "logout" and not bot_mode() and fields.get("confirm") == ["yes"]:
+            await self.worker.stop()
+            await auth.logout(account)
+            CONFIG.unlink(missing_ok=True)
+            STATUS.unlink(missing_ok=True)
+            await self.expire()
+        else:
+            raise SetupError("Refresh the page and try again.")
+
+    async def dispatch(self, request, fields):
+        t = time.monotonic()
+        if self.token and t >= self.expiry:
+            await self.expire()
+        action = fields.get("action", [""])[0]
+        if request.method == "POST" and action == "unlock":
+            while self.attempts and self.attempts[0] <= t - 300:
+                self.attempts.popleft()
+            if len(self.attempts) >= 10:
+                return PlainTextResponse("Wait five minutes.", 429)
+            if not secrets.compare_digest(
+                fields.get("key", [""])[0].encode(), admin_secret()
+            ):
+                self.attempts.append(t)
+                return ui.locked("Check your dashboard key.")
+            await self.expire()
+            self.token = secrets.token_urlsafe(32)
+            self.csrf = secrets.token_urlsafe(32)
+            self.expiry = t + TTL
+            self.attempts.clear()
+            response = RedirectResponse("/", 303)
+            response.set_cookie(
+                COOKIE,
+                self.token,
+                secure=True,
+                httponly=True,
+                samesite="strict",
+                max_age=TTL,
+            )
+            return response
+        if not self.token or not secrets.compare_digest(
+            request.cookies.get(COOKIE, "").encode(), self.token.encode()
+        ):
+            return (
+                ui.locked()
+                if request.url.path == "/" and request.method == "GET"
+                else PlainTextResponse("Locked", 403)
+            )
+        if request.method == "GET":
+            if request.url.path == "/":
+                return self.view()
+            name = request.path_params["name"]
+            kind = request.path_params["kind"]
+            if kind not in ("daily", "posts") or not re.fullmatch(
+                r"[0-9]{4}-[0-9]{2}\.csv", name
+            ):
+                return PlainTextResponse("Missing", 404)
+            root = directory(active_account().user_id) / "Review"
+            p = (root / "Daily" if kind == "daily" else root) / name
+            if not p.is_file() or p.is_symlink():
+                return PlainTextResponse("Missing", 404)
+            return FileResponse(p, filename=f"{kind}-{name}", media_type="text/csv")
+        if not secrets.compare_digest(
+            fields.get("csrf", [""])[0].encode(), self.csrf.encode()
+        ):
+            return PlainTextResponse("Invalid session", 403)
+        if action == "lock":
+            await self.expire()
+        else:
+            try:
+                async with asyncio.timeout(100):
+                    await self.action(action, fields)
+            except TimeoutError:
+                self.notice = "Operation timed out or QR expired. Retry in a minute."
+            except Exception as exc:  # noqa: BLE001 - use the redacted error translator
+                self.notice = failure(exc)
+        response = RedirectResponse("/", 303)
+        if not self.token:
+            response.delete_cookie(
+                COOKIE, secure=True, httponly=True, samesite="strict"
+            )
+        return response
+
+    async def endpoint(self, request: Request):
+        railway = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+        domain = railway or os.getenv("WATCH_HOST", "")
+        pattern = (
+            r"[a-z0-9-]+\.up\.railway\.app" if railway else r"[a-z0-9.-]+\.[a-z]{2,}"
+        )
+        if (
+            not re.fullmatch(pattern, domain)
+            or request.headers.get("host") != domain
+            or request.headers.get("x-forwarded-proto") != "https"
+            or request.url.query
+        ):
+            return PlainTextResponse("Use the assigned HTTPS address.", 403)
+        fields = {}
+        if request.method == "POST":
+            if (
+                request.headers.get("origin") != "https://" + domain
+                or request.headers.get("content-type", "").split(";")[0]
+                != "application/x-www-form-urlencoded"
+            ):
+                return PlainTextResponse("Invalid origin or form.", 403)
+            raw = bytearray()
+            async with asyncio.timeout(12):
+                async for chunk in request.stream():
+                    if len(raw) + len(chunk) > 65536:
+                        return PlainTextResponse("Form too large.", 413)
+                    raw.extend(chunk)
+            fields = parse_qs(raw.decode("utf-8"), max_num_fields=4500)
+        async with self.lock:
+            return await self.dispatch(request, fields)
+
+
+def create_app(console):
+    @asynccontextmanager
+    async def lifespan(app):
+        if (
+            os.getenv("MINI_CLOUD") != "1"
+            or ROOT.as_posix() != "/data/private"
+            or (
+                os.getenv("RAILWAY_PROJECT_ID")
+                and os.getenv("RAILWAY_VOLUME_MOUNT_PATH") != "/data"
+            )
+        ):
+            raise SetupError("Mount a private Railway volume at /data.")
+        folder(ROOT)
+        admin_secret()
+        if bot_mode():
+            bot_watch.identity()
+        elif os.getenv("RAILWAY_PROJECT_ID") or os.getenv("RAILWAY_PUBLIC_DOMAIN"):
+            raise SetupError(
+                "Use a dedicated Telegram bot on Railway. Set WATCH_BOT_TOKEN."
+            )
+        else:
+            credentials()
+        with (ROOT / "cloud.lock").open("a") as file:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if CONFIG.exists() and signed_in() and not PAUSED.exists():
+                try:
+                    console.worker.start()
+                except SetupError as exc:
+                    mark("needs attention", failure(exc))
+            timer = asyncio.create_task(console.timer())
+            try:
+                yield
+            finally:
+                timer.cancel()
+                await asyncio.gather(timer, return_exceptions=True)
+                await console.worker.stop(pause=False)
+                await console.expire()
+
+    routes = [
+        Route("/", console.endpoint, methods=["GET", "POST"]),
+        Route("/{kind}/{name}", console.endpoint, methods=["GET"]),
+    ]
+    app = Starlette(routes=routes, lifespan=lifespan)
+
+    async def privacy(request, call_next):
+        try:
+            r = await call_next(request)
+        except Exception:  # noqa: BLE001 - keep provider details out of responses and logs
+            r = PlainTextResponse(
+                "Unavailable. Check your private service configuration.", 503
+            )
+        r.headers.update(
+            {
+                "Cache-Control": "no-store, private",
+                "Referrer-Policy": "no-referrer",
+                "X-Frame-Options": "DENY",
+                "X-Content-Type-Options": "nosniff",
+                "Strict-Transport-Security": "max-age=31536000",
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+            }
+        )
+        return r
+
+    app.add_middleware(BaseHTTPMiddleware, dispatch=privacy)
+    return app
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    logging.getLogger("telethon").setLevel(logging.CRITICAL)
+    uvicorn.run(
+        create_app(Console()),
+        host="0.0.0.0",
+        port=int(os.getenv("PORT", "8080")),
+        access_log=False,
+        proxy_headers=False,
+        server_header=False,
+        ws="none",
+        log_level="error",
+    )

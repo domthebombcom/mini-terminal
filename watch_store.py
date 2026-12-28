@@ -15,7 +15,11 @@ from telethon import types
 
 from inbox import SECURITY_CHAT, SetupError, incoming, record, utc
 
-ROOT = Path.home() / "Library" / "Application Support" / "Mini Terminal"
+ROOT = (
+    Path("/data/private")
+    if os.getenv("MINI_CLOUD") == "1"
+    else Path.home() / "Library" / "Application Support" / "Mini Terminal"
+)
 CONFIG = ROOT / "watch.json"
 STATUS = ROOT / "watch-status.json"
 

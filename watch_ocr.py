@@ -13,8 +13,9 @@ from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
 from inbox import SetupError
 
-MAX_BYTES = 16 * 1024 * 1024
-MAX_PIXELS = 24_000_000
+CLOUD = os.getenv("MINI_CLOUD") == "1"
+MAX_BYTES = (8 if CLOUD else 16) * 1024 * 1024
+MAX_PIXELS = 8_000_000 if CLOUD else 24_000_000
 
 
 class TooLarge(Exception):
@@ -46,7 +47,7 @@ def normalize(raw):
             gray = ImageOps.autocontrast(paper.convert("L"))
             if gray.resize((1, 1)).getpixel((0, 0)) < 115:
                 gray = ImageOps.invert(gray)
-            gray.thumbnail((3600, 5200))
+            gray.thumbnail((2000, 3400) if CLOUD else (3600, 5200))
             if gray.width < 1000 and gray.height < 2000:
                 gray = gray.resize(
                     (gray.width * 2, gray.height * 2), Image.Resampling.LANCZOS
@@ -98,7 +99,7 @@ def recognize(raw):
     # No credentials, environment API keys or user-controlled filenames in this process.
     env = {
         k: os.environ[k]
-        for k in ("HOME", "LANG", "PATH", "TMPDIR", "LC_ALL")
+        for k in ("HOME", "LANG", "PATH", "TMPDIR", "LC_ALL", "MINI_CLOUD")
         if k in os.environ
     }
     p = subprocess.run(

@@ -30,6 +30,10 @@ class Login:
 
 
 def vault():
+    if os.getenv("MINI_CLOUD") == "1":
+        from cloud_vault import CloudVault
+
+        return CloudVault()
     # Reject plaintext, fallback and plugin backends. Do not write a session file.
     if sys.platform == "darwin":
         from keyring.backends.macOS import Keyring

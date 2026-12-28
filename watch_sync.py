@@ -2,6 +2,8 @@
 
 import asyncio
 import logging
+import os
+import shutil
 import time
 from datetime import datetime
 
@@ -243,6 +245,14 @@ class Listener:
                 raise ConnectionError()
             if settings(self.cfg["user"]) != self.cfg:
                 raise SetupError("Watch settings changed. Restart the watcher.")
+            if (
+                os.getenv("MINI_CLOUD") == "1"
+                and shutil.disk_usage(self.a.root).free < 64 * 1024 * 1024
+            ):
+                self.publish("low storage", "Export reports. Less than 64 MiB is free.")
+                raise SetupError(
+                    "Storage is low. Monitoring stopped before the disk filled."
+                )
             self.a.export()
             self.publish("connected" if self.scanned else "checking selected chats")
             await asyncio.sleep(12)
