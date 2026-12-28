@@ -68,14 +68,17 @@ def mark(state, detail=""):
 
 def credentials():
     app, secret = os.getenv("TELEGRAM_API_ID", ""), os.getenv("TELEGRAM_API_HASH", "")
-    if (
-        not app.isdecimal()
-        or not 0 < int(app) < 2**31
-        or not re.fullmatch("[a-fA-F0-9]{32}", secret)
-    ):
-        raise SetupError(
-            "Set your Telegram API ID and hash in your private app settings."
-        )
+    errors = []
+    if not app.strip():
+        errors.append("TELEGRAM_API_ID is missing or empty.")
+    elif not re.fullmatch(r"[0-9]{1,10}", app) or not 0 < int(app) < 2**31:
+        errors.append("TELEGRAM_API_ID must be a valid numeric app ID.")
+    if not secret.strip():
+        errors.append("TELEGRAM_API_HASH is missing or empty.")
+    elif not re.fullmatch("[a-fA-F0-9]{32}", secret):
+        errors.append("TELEGRAM_API_HASH must have 32 hexadecimal characters.")
+    if errors:
+        raise SetupError(" ".join(errors))
     return int(app), secret
 
 

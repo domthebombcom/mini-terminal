@@ -59,6 +59,20 @@ async def background(app):
                 pass
 
 
+def check_settings():
+    """Report all invalid fields together, with no values, before opening a port."""
+    problems = []
+    for check in (cloud.admin_secret, cloud.credentials):
+        try:
+            check()
+        except cloud.SetupError as error:
+            problems.append(str(error))
+    if problems:
+        raise SystemExit(
+            "Check Settings > Environment variables. " + " ".join(problems)
+        )
+
+
 def main():
     os.umask(0o077)
     logging.getLogger("telethon").setLevel(logging.CRITICAL)
@@ -67,6 +81,7 @@ def main():
         raise cloud.SetupError(
             "This branch is for an owner-operated personal app on FadeHost."
         )
+    check_settings()
     app = cloud.create_app(cloud.Console())
     if dashboard:
         print(

@@ -13,16 +13,14 @@ from watch_store import ROOT, atomic
 
 def admin_secret():
     key = os.getenv("WATCH_ADMIN_KEY", "")
-    if (
-        not 32 <= len(key) <= 200
-        or len(set(key)) < 12
-        or not key.isascii()
-        or not key.isprintable()
-        or key.strip() != key
-    ):
-        raise SetupError(
-            "Set WATCH_ADMIN_KEY to a private, randomly generated 32+ character password."
-        )
+    if not key.strip():
+        raise SetupError("WATCH_ADMIN_KEY is missing or empty.")
+    if key.strip() != key or not key.isascii() or not key.isprintable():
+        raise SetupError("WATCH_ADMIN_KEY needs printable ASCII without outer spaces.")
+    if not 32 <= len(key) <= 200:
+        raise SetupError("WATCH_ADMIN_KEY must have 32 to 200 characters.")
+    if len(set(key)) < 12:
+        raise SetupError("WATCH_ADMIN_KEY needs at least 12 distinct characters.")
     return key.encode()
 
 

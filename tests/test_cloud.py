@@ -365,6 +365,54 @@ class CloudTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(cloud.SetupError):
             await bot.call("sendMessage")
 
+    def test_startup_reports_all_empty_fields_before_listening(self):
+        import main
+
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(main.uvicorn, "run") as run,
+        ):
+            with self.assertRaises(SystemExit) as failure:
+                main.main()
+            run.assert_not_called()
+            for field in ("WATCH_ADMIN_KEY", "TELEGRAM_API_ID", "TELEGRAM_API_HASH"):
+                self.assertIn(field + " is missing or empty.", str(failure.exception))
+
+    def test_startup_validates_all_fields_without_echoing_input(self):
+        import main
+
+        main.check_settings()
+        for key, message in (
+            ("tiny-example", "32 to 200"),
+            ("a" * 40, "12 distinct"),
+            (" " + self.key, "printable ASCII"),
+            (self.key + "\n", "printable ASCII"),
+            (self.key + "é", "printable ASCII"),
+        ):
+            bad = {
+                "WATCH_ADMIN_KEY": key,
+                "TELEGRAM_API_ID": "sample-id",
+                "TELEGRAM_API_HASH": "sample-hash",
+            }
+            with patch.dict(os.environ, bad), self.assertRaises(SystemExit) as failure:
+                main.check_settings()
+            error = str(failure.exception)
+            self.assertIn(message, error)
+            self.assertIn("numeric app ID", error)
+            self.assertIn("32 hexadecimal", error)
+            for value in bad.values():
+                self.assertNotIn(value, error)
+
+    def test_startup_lists_only_invalid_settings(self):
+        import main
+
+        with patch.dict(os.environ, {"TELEGRAM_API_ID": "1" * 5000}):
+            with self.assertRaises(SystemExit) as failure:
+                main.check_settings()
+            self.assertIn("TELEGRAM_API_ID", str(failure.exception))
+            self.assertNotIn("WATCH_ADMIN_KEY", str(failure.exception))
+            self.assertNotIn("TELEGRAM_API_HASH", str(failure.exception))
+
     async def test_fadehost_dashboard_then_private_worker(self):
         import main
 
