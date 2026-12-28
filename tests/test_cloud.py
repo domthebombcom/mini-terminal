@@ -364,3 +364,45 @@ class CloudTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.counts(), {})
         with self.assertRaises(cloud.SetupError):
             await bot.call("sendMessage")
+
+    async def test_fadehost_dashboard_then_private_worker(self):
+        import main
+
+        os.environ["APP_URL"] = "https://my-inbox.fadehost.app"
+        self.assertTrue(main.configure())
+        del os.environ["RAILWAY_PUBLIC_DOMAIN"]
+        self.web.headers.update(
+            {"Host": "my-inbox.fadehost.app", "Origin": os.environ["APP_URL"]}
+        )
+        self.save()
+        await self.unlock()
+        await self.post("choose")
+        self.assertNotIn("Days of history", (await self.web.get("/")).text)
+        await self.post(
+            "start", round=self.c.worker.round, days="0", chats=str(CID), confirm="yes"
+        )
+        self.assertTrue(db.settings(UID)["since"])
+        self.assertTrue(self.c.worker.running())
+        del os.environ["APP_URL"]
+        self.assertFalse(main.configure())
+        os.environ["APP_URL"] = "https://foreign.invalid"
+        with self.assertRaises(cloud.SetupError):
+            main.configure()
+
+    async def test_live_only_makes_no_history_calls(self):
+        os.environ["MINI_LIVE_ONLY"] = "1"
+        archive = db.Archive(db.directory(UID))
+        self.addCleanup(archive.close)
+        listener = watch_sync.Listener(archive, CFG)
+        with (
+            patch.object(asyncio, "sleep", side_effect=asyncio.CancelledError()),
+            self.assertRaises(asyncio.CancelledError),
+        ):
+            await listener.scan(self.fake)
+        self.assertIn(CID, listener.sources)
+        item = types.Message(
+            id=5, peer_id=PEER, date=datetime.now(UTC), message="Test +4", post=True
+        )
+        await listener.on_message(Obj(chat_id=CID, message=item))
+        self.assertEqual(archive.current(CID, 5)["caption"], "Test +4")
+        self.assertEqual(archive.cursor(CID), (0, 0, 0))

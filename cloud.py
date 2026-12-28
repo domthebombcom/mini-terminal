@@ -1,4 +1,4 @@
-"""Single-user Railway entry point. This module never imports the legacy web catalog."""
+"""Single-user cloud entry point. This module never imports the legacy web catalog."""
 
 import asyncio
 import base64
@@ -74,7 +74,7 @@ def credentials():
         or not re.fullmatch("[a-fA-F0-9]{32}", secret)
     ):
         raise SetupError(
-            "Set your Telegram API ID and hash in the private Railway service variables."
+            "Set your Telegram API ID and hash in your private app settings."
         )
     return int(app), secret
 
@@ -273,6 +273,8 @@ class Watcher:
             await asyncio.to_thread(check_engine)
         uid = account.user_id
         since = (datetime.now(UTC) - timedelta(days=days)).isoformat() if days else ""
+        if os.getenv("MINI_LIVE_ONLY") == "1":
+            since = datetime.now(UTC).isoformat()
         cfg = {"user": uid, "chats": chats, "ocr": ocr, "since": since}
         await self.stop()
         old = json.loads(CONFIG.read_text()) if CONFIG.exists() else {}
@@ -486,7 +488,7 @@ def create_app(console):
                 and os.getenv("RAILWAY_VOLUME_MOUNT_PATH") != "/data"
             )
         ):
-            raise SetupError("Mount a private Railway volume at /data.")
+            raise SetupError("Mount a private volume at /data.")
         folder(ROOT)
         admin_secret()
         if bot_mode():

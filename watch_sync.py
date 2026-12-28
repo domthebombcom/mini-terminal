@@ -202,6 +202,15 @@ class Listener:
                 self.a.ingest(self.cfg["user"], d, m, self.cfg["ocr"])
 
     async def scan(self, client):
+        if os.getenv("MINI_LIVE_ONLY") == "1":
+            # A personal live client, with no bulk history requests or channel scraping.
+            while True:
+                async with asyncio.timeout(180):
+                    await self.refresh(client)
+                for cid in self.sources:
+                    self.scanned[cid] = now()
+                    self.warnings.pop(cid, None)
+                await asyncio.sleep(600)
         refresh_due = 0
         while True:
             refresh = time.monotonic() >= refresh_due
@@ -254,7 +263,11 @@ class Listener:
                     "Storage is low. Monitoring stopped before the disk filled."
                 )
             self.a.export()
-            self.publish("connected" if self.scanned else "checking selected chats")
+            self.publish(
+                "connected"
+                if self.scanned and self.sources
+                else "checking selected chats"
+            )
             await asyncio.sleep(12)
 
     async def listen(self, client):

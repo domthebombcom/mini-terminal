@@ -1,6 +1,0 @@
-# Install separately from the public FastAPI service. Python 3.11+
-Telethon==1.45.0
-keyring==25.6.0
-qrcode==8.2
-mcp==1.30.0
-tzdata>=2025.2

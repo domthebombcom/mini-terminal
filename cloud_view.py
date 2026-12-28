@@ -1,6 +1,7 @@
 """Server-rendered owner console. No scripts, trackers or external assets."""
 
 import html
+import os
 import re
 from pathlib import Path
 
@@ -71,7 +72,7 @@ def locked(notice=""):
 def signin(csrf, stage, image, phone):
     head = "<h1>Link your Telegram account</h1><article>"
     if stage == "code":
-        body = "<p>Telegram sent a login code for the number you configured on Railway. Use it only on your own deployment.</p>"
+        body = "<p>Telegram sent a login code for the number you configured on this server. Use it only on your own deployment.</p>"
         body += form(csrf, "code", "Verify", secret("value", "One-time code"))
     elif stage == "password":
         body = form(
@@ -120,10 +121,10 @@ def choices(csrf, dialogs, config, nonce, bot=False):
         '<label><input type="checkbox" name="permit" value="yes"> I have permission for the selected OCR, including any required exception and ongoing participant consent.</label>'
         '<label><input type="checkbox" name="confirm" value="yes" required> Store selected messages and reports on my private volume and run in the background.</label>'
     )
-    if bot:
+    if bot or os.getenv("MINI_LIVE_ONLY") == "1":
         fields = (
             fields[: fields.index("<label>Days of history")]
-            + '<input type="hidden" name="days" value="0"><p>This bot receives eligible new messages only. No personal history is imported.</p>'
+            + '<input type="hidden" name="days" value="0"><p>This service receives eligible new messages only. No personal history is imported.</p>'
             + fields[fields.index('<p><a href="https://telegram.org') :]
         )
     return (
@@ -180,6 +181,8 @@ def dashboard(csrf, status, root, running, free, configured, bot=False):
             body
             + "<p>Telegram Bot API · Send a message to your bot or add it to a chat you manage. After the first post, select Choose chats. To revoke the token use BotFather.</p>"
         )
+    if os.getenv("MINI_LIVE_ONLY") == "1":
+        body += "<aside>After the connection is confirmed, turn off Web address in FadeHost Settings and restart the app. This lets the worker run without a browser. Enable it again temporarily to download reports.</aside>"
     body += "<details><summary>Account controls</summary><article>"
     body += form(
         csrf,

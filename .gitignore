@@ -23,3 +23,7 @@ Review/
 account-*/
 *.sqlite3-*
 *.plist
+
+*.fernet
+bot-offset.json
+bot-sources.json

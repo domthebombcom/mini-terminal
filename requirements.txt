@@ -1,5 +1,4 @@
-fastapi
-uvicorn
-websockets
-jinja2
-telethon
+-r requirements-cloud.txt
+tesserocr==2.13.0
+tessdata==1.0.0
+tessdata-eng==1.0.0

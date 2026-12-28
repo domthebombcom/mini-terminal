@@ -11,11 +11,12 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont, ImageOps, UnidentifiedImageError
 
-from inbox import SetupError
+if __name__ != "__main__":
+    from inbox import SetupError
 
 CLOUD = os.getenv("MINI_CLOUD") == "1"
-MAX_BYTES = (8 if CLOUD else 16) * 1024 * 1024
-MAX_PIXELS = 8_000_000 if CLOUD else 24_000_000
+MAX_BYTES = (6 if CLOUD else 16) * 1024 * 1024
+MAX_PIXELS = 6_000_000 if CLOUD else 24_000_000
 
 
 class TooLarge(Exception):
@@ -41,17 +42,22 @@ def normalize(raw):
                 raise TooLarge()
             if getattr(img, "is_animated", False):
                 raise ValueError("animation")
+            if CLOUD:
+                img.draft("L", (1100, 1700))
+                img.thumbnail((1550, 2700))
             im = ImageOps.exif_transpose(img).convert("RGBA")
             paper = Image.new("RGBA", im.size, "white")
             paper.alpha_composite(im)
             gray = ImageOps.autocontrast(paper.convert("L"))
             if gray.resize((1, 1)).getpixel((0, 0)) < 115:
                 gray = ImageOps.invert(gray)
-            gray.thumbnail((2000, 3400) if CLOUD else (3600, 5200))
+            gray.thumbnail((1550, 2700) if CLOUD else (3600, 5200))
             if gray.width < 1000 and gray.height < 2000:
                 gray = gray.resize(
                     (gray.width * 2, gray.height * 2), Image.Resampling.LANCZOS
                 )
+            if CLOUD:
+                gray.thumbnail((1550, 2700))
             out = io.BytesIO()
             gray.save(out, "PNG")
             return out.getvalue()
@@ -81,6 +87,39 @@ def vision(png):
 
 
 def tesseract(png):
+    if CLOUD:
+        import tesserocr
+
+        model = Path(sys.prefix) / "share" / "tessdata"
+        with (
+            Image.open(io.BytesIO(png)) as img,
+            tesserocr.PyTessBaseAPI(
+                path=str(model),
+                lang="eng",
+                psm=tesserocr.PSM.SINGLE_BLOCK,
+                oem=tesserocr.OEM.LSTM_ONLY,
+            ) as api,
+        ):
+            api.SetImage(img)
+            first = api.GetUTF8Text().strip()
+            scores = api.AllWordConfidences()
+            if scores and min(scores) < 65:
+                # A second scale often separates a price from an adjacent digit.
+                # Prefer the second read only on a meaningful confidence gain.
+                second = img.resize(
+                    (max(1, int(img.width * 0.9)), max(1, int(img.height * 0.9)))
+                )
+                api.SetImage(second)
+                alt = api.GetUTF8Text().strip()
+                other = api.AllWordConfidences()
+                if (
+                    other
+                    and abs(len(other) - len(scores)) <= len(scores) // 8
+                    and sum(other) / len(other) > sum(scores) / len(scores) + 3
+                    and len(alt) >= 0.85 * len(first)
+                ):
+                    return alt
+            return first
     binary = shutil.which("tesseract")
     if not binary:
         raise RuntimeError("OCR unavailable")

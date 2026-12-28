@@ -1,4 +1,4 @@
-"""Single-owner Railway session store. Only sealed authorization goes onto the volume."""
+"""Single-owner cloud session store. Only sealed authorization goes onto the volume."""
 
 import base64
 import os
