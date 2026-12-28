@@ -211,7 +211,7 @@ class PrivateInbox(unittest.IsolatedAsyncioTestCase):
             tools = (await session.list_tools()).tools
             self.assertEqual(
                 {t.name for t in tools},
-                {"list_chats", "read_messages", "search_messages", "get_photo"},
+                {"list_chats", "read_messages", "search_messages", "get_photo", "read_pick_queue"},
             )
             self.assertTrue(all(t.annotations.readOnlyHint for t in tools))
 

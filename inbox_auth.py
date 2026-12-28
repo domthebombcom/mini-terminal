@@ -69,14 +69,14 @@ def clean(s):
     return "".join(c if not unicodedata.category(c).startswith("C") else " " for c in s)[:96]
 
 
-def make_client(api_id, api_hash, session=""):
+def make_client(api_id, api_hash, session="", *, updates=False):
     return TelegramClient(
         StringSession(session),
         api_id,
         api_hash,
         device_model="Mini Terminal",
         app_version="1.0",
-        receive_updates=not bool(session),
+        receive_updates=updates or not bool(session),
         flood_sleep_threshold=15,
         request_retries=2,
         connection_retries=2,
@@ -84,8 +84,8 @@ def make_client(api_id, api_hash, session=""):
 
 
 @asynccontextmanager
-async def connected(login):
-    client = make_client(login.api_id, login.api_hash, login.session)
+async def connected(login, *, updates=False):
+    client = make_client(login.api_id, login.api_hash, login.session, updates=updates)
     try:
         await client.connect()
         user = await client.get_me()

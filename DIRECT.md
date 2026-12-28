@@ -2,6 +2,8 @@
 
 Use the Telegram API through Telethon to read your own accessible cloud history. The Excel export runs locally. The optional ChatGPT tools run on the same computer, using a private connection. No subscription to a messaging relay is required.
 
+For continuous capture and local image recognition, start with [Watch](WATCH.md). The tools below share the same local Telegram sign-in. The Watch list and the ChatGPT access list are independent.
+
 ## Connect once
 
 1. Install [Python 3.11 or newer](https://www.python.org/downloads/) and download or clone this branch. Use the repository root, alongside `direct.py`. Keep the folder on your computer.
@@ -50,10 +52,11 @@ Only requested tool results enter ChatGPT. Treat messages, names, links and imag
 | `list_chats` | Only selected dialog names, IDs, archive status and unread counts. Use `next_offset` for more. |
 | `read_messages` | Incoming messages and captions for one selected chat. |
 | `search_messages` | Telegram text search within one selected chat. |
+| `read_pick_queue` | Current local captions and OCR results in capture order for a chat enabled separately in Watch, OCR and the private MCP list. Pass `next_before` as `before`. These are review candidates. |
 | `get_photo` | One explicitly requested, eligible incoming JPEG photo up to 4 MB. Protected or disappearing photos are excluded. |
 
 Read and search return at most 100 messages per call. Continue with `next_before_id` until it is null, including after an empty page. This page size limits one response, not the accessible history. No tool sends, forwards, reacts to, deletes or marks messages as read.
 
 ## Developer checks
 
-Install `requirements-direct.txt` in the private virtual environment. Run `python -m unittest discover -s tests -v` with that interpreter from the repository root. The tests use synthetic data and a local MCP handshake. A real account still needs the sign-in and status checks above. Keep `inbox_mcp.py` separate from the unauthenticated web catalog and never deploy a personal session in a public service.
+Install `requirements-watch.txt` for the full test suite, including the direct dependencies. Run `python -m unittest discover -s tests -v` with that interpreter from the repository root. The tests use synthetic data and a local MCP handshake. A real account still needs the sign-in and status checks above. Keep `inbox_mcp.py` separate from the unauthenticated web catalog and never deploy a personal session in a public service.

@@ -1,5 +1,9 @@
 # Mini Terminal
 
+## Continuous private watch on Mac
+
+Open **Watch.command** to connect Telegram, select chats and start local screenshot recognition. The watcher resumes at login, catches up on accessible history and writes monthly review files you can open in Excel. It does not use the hosted web app. [Setup, permissions, status and stop instructions](WATCH.md).
+
 ## Private inbox
 
 [Connect your Telegram account](DIRECT.md) to export received messages to Excel or to read selected chats through private MCP tools. Mini Terminal talks to the Telegram API through Telethon. The local launcher stores sign-in material in your OS credential store. It does not start the web catalog, send messages or require a messaging relay.

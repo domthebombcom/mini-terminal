@@ -91,6 +91,10 @@ async def run(command):
         return 0
     account = load()
     if command == "logout":
+        if sys.platform == "darwin":
+            from watch import PLIST, stop
+            if PLIST.exists():
+                stop()
         await logout(account)
         return 0
     if command == "tunnel":

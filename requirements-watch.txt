@@ -1,0 +1,3 @@
+-r requirements-direct.txt
+Pillow==12.3.0
+pyobjc-framework-Vision==13.1 ; sys_platform == "darwin"
