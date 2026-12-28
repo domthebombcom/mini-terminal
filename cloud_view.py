@@ -69,7 +69,18 @@ def locked(notice=""):
     )
 
 
-def signin(csrf, stage, image, phone):
+def setup_help():
+    return (
+        "<h1>Check the Telegram settings</h1><article>"
+        "<p>Open API development tools at "
+        '<a href="https://my.telegram.org/apps" target="_blank" rel="noreferrer">my.telegram.org</a>. '
+        "Copy the app ID and hash from the same application.</p>"
+        "<p>In FadeHost, open Settings → Environment variables. Save the corrected values "
+        "and reopen this page after the app restarts. Keep your dashboard key unchanged.</p></article>"
+    )
+
+
+def signin(csrf, stage, image, phone, *, check_hash=False):
     head = "<h1>Link your Telegram account</h1><article>"
     if stage == "code":
         body = "<p>Telegram sent a login code for the number you configured on this server. Use it only on your own deployment.</p>"
@@ -89,10 +100,20 @@ def signin(csrf, stage, image, phone):
         )
     else:
         body = "<p>This server will hold a full Telegram user session. Continue only on your own private deployment. Never share a QR, code or password with anyone.</p>"
+        confirm = ""
+        if check_hash:
+            confirm = (
+                "<aside>The saved hash looks different from the usual 32 hexadecimal characters. "
+                "Compare it with the complete <b>App api_hash</b> in "
+                '<a href="https://my.telegram.org/apps" target="_blank" rel="noreferrer">Telegram API development tools</a>. '
+                "If it differs, correct TELEGRAM_API_HASH in FadeHost before continuing."
+                '<label><input type="checkbox" name="confirm_hash" value="yes" required> '
+                "I checked the saved hash and want Telegram to verify these app credentials.</label></aside>"
+            )
         if phone:
-            body += form(csrf, "phone", "Send a code to my configured number")
+            body += form(csrf, "phone", "Send a code to my configured number", confirm)
         else:
-            body += form(csrf, "qr", "Show sign-in QR")
+            body += form(csrf, "qr", "Show sign-in QR", confirm)
             body += "<p>On one phone only? Set WATCH_PHONE in server settings with your country code to enable phone login instead.</p>"
     if stage:
         body += "<br>" + form(csrf, "cancel", "Cancel sign-in", subtle=True)

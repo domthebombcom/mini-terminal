@@ -59,10 +59,13 @@ async def background(app):
                 pass
 
 
-def check_settings():
-    """Report all invalid fields together, with no values, before opening a port."""
+def check_settings(*, dashboard=False):
+    """Require the owner key in both modes. Keep setup errors behind the lock."""
     problems = []
-    for check in (cloud.admin_secret, cloud.credentials):
+    checks = (
+        (cloud.admin_secret,) if dashboard else (cloud.admin_secret, cloud.credentials)
+    )
+    for check in checks:
         try:
             check()
         except cloud.SetupError as error:
@@ -81,7 +84,7 @@ def main():
         raise cloud.SetupError(
             "This branch is for an owner-operated personal app on FadeHost."
         )
-    check_settings()
+    check_settings(dashboard=dashboard)
     app = cloud.create_app(cloud.Console())
     if dashboard:
         print(

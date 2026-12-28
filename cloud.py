@@ -67,19 +67,27 @@ def mark(state, detail=""):
 
 
 def credentials():
-    app, secret = os.getenv("TELEGRAM_API_ID", ""), os.getenv("TELEGRAM_API_HASH", "")
+    app = os.getenv("TELEGRAM_API_ID", "").strip()
+    secret = os.getenv("TELEGRAM_API_HASH", "").strip()
     errors = []
-    if not app.strip():
+    if not app:
         errors.append("TELEGRAM_API_ID is missing or empty.")
     elif not re.fullmatch(r"[0-9]{1,10}", app) or not 0 < int(app) < 2**31:
         errors.append("TELEGRAM_API_ID must be a valid numeric app ID.")
-    if not secret.strip():
+    if not secret:
         errors.append("TELEGRAM_API_HASH is missing or empty.")
-    elif not re.fullmatch("[a-fA-F0-9]{32}", secret):
-        errors.append("TELEGRAM_API_HASH must have 32 hexadecimal characters.")
+    elif not re.fullmatch(r"[a-zA-Z0-9_-]{1,256}", secret):
+        errors.append(
+            "TELEGRAM_API_HASH must be the app hash alone, without a label, quotes or spaces."
+        )
     if errors:
         raise SetupError(" ".join(errors))
     return int(app), secret
+
+
+def unusual_hash(secret):
+    # Only Telegram can authenticate the pair. This is a copy/paste warning.
+    return re.fullmatch(r"[0-9a-fA-F]{32}", secret) is None
 
 
 class Authorization:
@@ -105,7 +113,7 @@ class Authorization:
             finally:
                 await client.disconnect()
 
-    async def advance(self, action, value):
+    async def advance(self, action, value, *, confirmed=False):
         phone = os.getenv("WATCH_PHONE", "")
         if action == "cancel":
             await self.close()
@@ -122,7 +130,12 @@ class Authorization:
                 raise SetupError(
                     "Check your configured sign-in method and WATCH_PHONE."
                 )
-            self.client = auth.make_client(*credentials())
+            api_id, api_hash = credentials()
+            if unusual_hash(api_hash) and not confirmed:
+                raise SetupError(
+                    "Check the saved App api_hash before sending it to Telegram."
+                )
+            self.client = auth.make_client(api_id, api_hash)
             self.deadline = time.monotonic() + 240
             self.next_start = time.monotonic() + 60
             await self.client.connect()
@@ -321,11 +334,16 @@ class Console:
     def view(self):
         message, self.notice = self.notice, ""
         if not signed_in():
+            try:
+                _, api_hash = credentials()
+            except SetupError as exc:
+                return ui.page(ui.setup_help(), self.csrf, str(exc))
             body = ui.signin(
                 self.csrf,
                 self.auth.stage,
                 self.auth.image,
                 bool(os.getenv("WATCH_PHONE")),
+                check_hash=unusual_hash(api_hash),
             )
         else:
             uid = active_account().user_id
@@ -350,7 +368,22 @@ class Console:
     async def action(self, action, fields):
         if not signed_in():
             try:
-                await self.auth.advance(action, fields.get("value", [""])[0])
+                await self.auth.advance(
+                    action,
+                    fields.get("value", [""])[0],
+                    confirmed=fields.get("confirm_hash") == ["yes"],
+                )
+            except (errors.ApiIdInvalidError, errors.ConnectionApiIdInvalidError):
+                await self.auth.close()
+                raise SetupError(
+                    "Telegram rejected the app credentials. Check that App api_id and App api_hash "
+                    "come from the same app at my.telegram.org/apps, then update FadeHost settings."
+                ) from None
+            except errors.ApiIdPublishedFloodError:
+                await self.auth.close()
+                raise SetupError(
+                    "Telegram has restricted this app ID. Stop and check the app with Telegram."
+                ) from None
             except BaseException:
                 await self.auth.close()
                 raise
@@ -500,7 +533,7 @@ def create_app(console):
             raise SetupError(
                 "Use a dedicated Telegram bot on Railway. Set WATCH_BOT_TOKEN."
             )
-        else:
+        elif not os.getenv("WATCH_HOST"):
             credentials()
         with (ROOT / "cloud.lock").open("a") as file:
             fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -392,14 +392,14 @@ class CloudTest(unittest.IsolatedAsyncioTestCase):
             bad = {
                 "WATCH_ADMIN_KEY": key,
                 "TELEGRAM_API_ID": "sample-id",
-                "TELEGRAM_API_HASH": "sample-hash",
+                "TELEGRAM_API_HASH": "sample hash",
             }
             with patch.dict(os.environ, bad), self.assertRaises(SystemExit) as failure:
                 main.check_settings()
             error = str(failure.exception)
             self.assertIn(message, error)
             self.assertIn("numeric app ID", error)
-            self.assertIn("32 hexadecimal", error)
+            self.assertIn("app hash alone", error)
             for value in bad.values():
                 self.assertNotIn(value, error)
 
@@ -412,6 +412,70 @@ class CloudTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("TELEGRAM_API_ID", str(failure.exception))
             self.assertNotIn("WATCH_ADMIN_KEY", str(failure.exception))
             self.assertNotIn("TELEGRAM_API_HASH", str(failure.exception))
+
+    async def test_setup_stays_locked_and_stops_bad_input_before_connecting(self):
+        import main
+
+        for bad in ("", "hash=not-a-token", "h" * 257, "fake bot:token"):
+            with patch.dict(os.environ, {"TELEGRAM_API_HASH": bad}):
+                main.check_settings(dashboard=True)
+                with self.assertRaises(SystemExit):
+                    main.check_settings(dashboard=False)
+                locked = (await self.web.get("/")).text
+                self.assertIn("Unlock", locked)
+                self.assertNotIn("TELEGRAM_API_HASH", locked)
+                await self.unlock()
+                setup = (await self.web.get("/")).text
+                self.assertIn("Check the Telegram settings", setup)
+                self.assertNotIn("Show sign-in QR", setup)
+                if bad:
+                    self.assertNotIn(bad, setup)
+                await self.post("qr", confirm_hash="yes")
+                self.fake.connect.assert_not_awaited()
+                await self.post("lock")
+        with (
+            patch.dict(os.environ, {"WATCH_ADMIN_KEY": "weak"}),
+            self.assertRaises(SystemExit),
+        ):
+            main.check_settings(dashboard=True)
+
+    async def test_opaque_hash_requires_owner_confirmation_for_both_methods(self):
+        token = "e" * 26
+        with patch.dict(os.environ, {"TELEGRAM_API_HASH": token}):
+            await self.unlock()
+            page = (await self.web.get("/")).text
+            self.assertIn("confirm_hash", page)
+            self.assertNotIn(token, page)
+            await self.post("qr")
+            with patch.dict(os.environ, {"WATCH_PHONE": "+12025550198"}):
+                await self.post("phone")
+            self.fake.connect.assert_not_awaited()
+            self.assertFalse(cloud.signed_in())
+            await self.post("qr", confirm_hash="yes")
+            auth.make_client.assert_called_once_with(1234, token)
+            self.fake.qr_login.assert_awaited_once()
+            self.assertFalse(cloud.signed_in())
+            await self.post("check")
+            self.assertEqual(auth.load().api_hash, token)
+
+    async def test_telegram_rejection_never_creates_a_session_or_echoes_secrets(self):
+        self.fake.qr_login.side_effect = errors.ApiIdInvalidError(request=None)
+        await self.unlock()
+        await self.post("qr")
+        page = (await self.web.get("/")).text
+        self.assertIn("Telegram rejected the app credentials", page)
+        self.assertNotIn(os.environ["TELEGRAM_API_HASH"], page)
+        self.assertFalse(cloud.signed_in())
+        self.fake.disconnect.assert_awaited_once()
+
+    def test_outer_whitespace_only_is_removed(self):
+        secret = "Ba" * 16
+        with patch.dict(
+            os.environ,
+            {"TELEGRAM_API_HASH": "  " + secret + "\r\n", "TELEGRAM_API_ID": " 1234 "},
+        ):
+            self.assertEqual(cloud.credentials(), (1234, secret))
+            self.assertFalse(cloud.unusual_hash(cloud.credentials()[1]))
 
     async def test_fadehost_dashboard_then_private_worker(self):
         import main

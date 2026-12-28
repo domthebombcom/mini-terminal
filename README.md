@@ -38,6 +38,12 @@ This branch runs a personal Telegram reader in a single FadeHost **Free** app. Y
 
 The host supplies `APP_URL` while web access is enabled. Do not set it manually. The host also supplies `PORT`. Do not commit a configuration file with credentials.
 
+## Troubleshooting sign-in
+
+The dashboard can start while Telegram settings need correction. Unlock it first to see any setup warning. A running web app alone does not indicate a Telegram connection. The background worker still requires configuration.
+
+If the saved hash looks unusual, compare it privately with the entire **App api_hash** at [Telegram API development tools](https://my.telegram.org/apps). Use the ID from that same application. The reader trims outer whitespace and never guesses missing characters. Only confirm the warning if the two values match their originals. Confirmation allows a sign-in request to Telegram. Linking the account still requires Telegram authorization. If Telegram rejects the credentials, fix them in FadeHost under **Settings → Environment variables** and save. Do not send your credentials in chat.
+
 ## View reports, change chats or stop
 
 Temporarily enable Web address, restart the app and use the assigned HTTPS dashboard. Sessions lock after 20 minutes. Select **Daily summary** or **Messages & OCR** for monthly, Excel-compatible CSVs. **Pause** stops collection. **Choose chats** replaces the selection and requires you to reconfirm OCR. Old files remain private to the hosting account. When done, disable the web address and restart to resume background operation. A restart can cause a short gap.
