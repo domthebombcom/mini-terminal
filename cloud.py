@@ -23,7 +23,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import FileResponse, PlainTextResponse, RedirectResponse
 from starlette.routing import Route
-from telethon import errors
+from telethon import errors, types
 
 import bot_watch
 import cloud_view as ui
@@ -90,11 +90,53 @@ def unusual_hash(secret):
     return re.fullmatch(r"[0-9a-fA-F]{32}", secret) is None
 
 
+def login_phone(value):
+    # Accept punctuation from a pasted contact, but never guess a country code.
+    phone = re.sub(r"[ ()\u00a0\u202f.\u2010\u2011-]", "", value)
+    if len(value) > 48 or not re.fullmatch(r"\+[1-9][0-9]{5,14}", phone):
+        raise SetupError(
+            "Enter your Telegram number with + and the country code. "
+            "For a US number, use +1 followed by ten digits."
+        )
+    if phone.startswith("+1") and len(phone) != 12:
+        raise SetupError("Enter ten digits after +1, including the area code.")
+    return phone
+
+
+def delivery_hint(sent):
+    if isinstance(sent, types.auth.SentCodePaymentRequired):
+        raise SetupError(
+            "Telegram requires payment for this method. No payment was made. Use QR sign-in instead."
+        )
+    method = sent.type
+    if isinstance(method, types.auth.SentCodeTypeApp):
+        return "Open the Telegram app and look for a login code in the verified Telegram chat."
+    if isinstance(
+        method,
+        (
+            types.auth.SentCodeTypeSms,
+            types.auth.SentCodeTypeSmsWord,
+            types.auth.SentCodeTypeSmsPhrase,
+        ),
+    ):
+        return "Check your text messages for the Telegram login code."
+    if isinstance(method, types.auth.SentCodeTypeCall):
+        return "Listen for your login code on the automated phone call from Telegram."
+    raise SetupError(
+        "Telegram requested a verification method this dashboard does not support. Use QR sign-in instead."
+    )
+
+
 class Authorization:
     def __init__(self):
         self.client = self.task = None
-        self.stage = self.image = self.code_hash = ""
+        self.stage = self.image = ""
+        self.clear_phone()
         self.deadline = self.next_start = 0
+
+    def clear_phone(self):
+        self.phone = self.code_hash = self.hint = ""
+        self.mistakes = 0
 
     async def close(self, revoke=True):
         if self.task:
@@ -102,7 +144,8 @@ class Authorization:
             await asyncio.gather(self.task, return_exceptions=True)
         client = self.client
         self.client = self.task = None
-        self.stage = self.image = self.code_hash = ""
+        self.stage = self.image = ""
+        self.clear_phone()
         if client:
             try:
                 if revoke:
@@ -114,22 +157,25 @@ class Authorization:
                 await client.disconnect()
 
     async def advance(self, action, value, *, confirmed=False):
-        phone = os.getenv("WATCH_PHONE", "")
         if action == "cancel":
             await self.close()
             return
         if self.stage and time.monotonic() >= self.deadline:
             await self.close()
             raise SetupError("Sign-in expired. Start again.")
+        if self.stage and action in ("phone", "qr"):
+            # A double tap or an old tab must not cancel a pending code.
+            return
         if not self.stage and action in ("phone", "qr"):
             if time.monotonic() < self.next_start:
-                raise SetupError("Please wait a minute before another sign-in.")
-            if (bool(phone) != (action == "phone")) or (
-                phone and not re.fullmatch(r"\+[1-9][0-9]{5,14}", phone)
-            ):
+                remaining = max(1, int(self.next_start - time.monotonic()) + 1)
                 raise SetupError(
-                    "Check your configured sign-in method and WATCH_PHONE."
+                    f"Wait {remaining} seconds before starting another sign-in."
                 )
+            configured = os.getenv("WATCH_PHONE", "")
+            if configured and (action != "phone" or value):
+                raise SetupError("Use the number configured in WATCH_PHONE.")
+            phone = login_phone(configured or value) if action == "phone" else ""
             api_id, api_hash = credentials()
             if unusual_hash(api_hash) and not confirmed:
                 raise SetupError(
@@ -141,6 +187,8 @@ class Authorization:
             await self.client.connect()
             if phone:
                 sent = await self.client.send_code_request(phone)
+                self.hint = delivery_hint(sent)
+                self.phone = phone
                 self.code_hash = sent.phone_code_hash
                 self.stage = "code"
             else:
@@ -158,13 +206,14 @@ class Authorization:
                 await self.task
             elif self.stage == "code" and action == "code" and value.strip():
                 await self.client.sign_in(
-                    phone=phone, code=value.strip(), phone_code_hash=self.code_hash
+                    phone=self.phone, code=value.strip(), phone_code_hash=self.code_hash
                 )
             elif self.stage == "password" and action == "password" and value:
                 await self.client.sign_in(password=value)
             else:
                 raise SetupError("Restart sign-in.")
         except errors.SessionPasswordNeededError:
+            self.clear_phone()
             self.stage = "password"
             self.image = ""
             return
@@ -344,6 +393,7 @@ class Console:
                 self.auth.image,
                 bool(os.getenv("WATCH_PHONE")),
                 check_hash=unusual_hash(api_hash),
+                hint=self.auth.hint,
             )
         else:
             uid = active_account().user_id
@@ -368,11 +418,46 @@ class Console:
     async def action(self, action, fields):
         if not signed_in():
             try:
+                if action == "phone" and len(fields.get("value", [])) > 1:
+                    raise SetupError("Enter only one phone number.")
                 await self.auth.advance(
                     action,
                     fields.get("value", [""])[0],
                     confirmed=fields.get("confirm_hash") == ["yes"],
                 )
+            except (
+                errors.PhoneCodeInvalidError,
+                errors.PasswordHashInvalidError,
+            ) as exc:
+                self.auth.mistakes += 1
+                if self.auth.mistakes >= 3:
+                    await self.auth.close()
+                    raise SetupError(
+                        "Too many incorrect entries. Start sign-in again."
+                    ) from None
+                if isinstance(exc, errors.PhoneCodeInvalidError):
+                    raise SetupError(
+                        "Incorrect code. Retry with the latest code from Telegram."
+                    ) from None
+                raise SetupError(
+                    "Check your Telegram two-step password and try again."
+                ) from None
+            except errors.PhoneCodeExpiredError:
+                await self.auth.close()
+                raise SetupError(
+                    "The Telegram code expired. Start sign-in again."
+                ) from None
+            except (errors.PhoneNumberInvalidError, errors.PhoneNumberUnoccupiedError):
+                await self.auth.close()
+                raise SetupError(
+                    "Check the number and country code for your existing Telegram account."
+                ) from None
+            except errors.FloodWaitError as exc:
+                self.auth.next_start = max(
+                    self.auth.next_start, time.monotonic() + exc.seconds
+                )
+                await self.auth.close()
+                raise
             except (errors.ApiIdInvalidError, errors.ConnectionApiIdInvalidError):
                 await self.auth.close()
                 raise SetupError(

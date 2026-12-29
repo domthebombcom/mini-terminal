@@ -15,7 +15,7 @@ This branch runs a personal Telegram reader in a single FadeHost **Free** app. Y
 2. Choose **Free**. Use the settings below. Select the correct branch before adding credentials. Do not use a default-branch deployment of the old catalog.
 3. In **Environment variables**, set the private values from the second table. Get your own API credentials from [Telegram API development tools](https://my.telegram.org/apps). Use a password manager to create a random 40-character dashboard key. Save a copy privately. A changed key cannot open the existing session.
 4. Deploy. Keep web access enabled temporarily. Turn off automatic deployment from GitHub after setup or pin the reviewed deployment if available. Open only your assigned HTTPS address under `fadehost.app`. Unlock with the dashboard key. If it does not show **Private watch**, stop and verify the branch and deployment. 
-5. Complete Telegram sign-in on your own deployment. For a phone-only setup, set `WATCH_PHONE` first. Request one login code and enter it there. If configured, complete two-step verification. For QR sign-in, leave the phone variable unset, open the private dashboard on another screen and scan in **Telegram → Settings → Devices → Link Desktop Device**. Keep that screen private.
+5. Under **Sign in by phone**, enter your Telegram number including the plus sign and country code. Tap **Send login code** once. Follow the delivery instructions and return to the same tab to enter the code and, if prompted, your Telegram two-step password. Keep both private. The dashboard holds the entered number in memory during sign-in without adding it to settings or the saved session record. Signing in gives this server a full Telegram session. If needed, expand **Use a QR code instead** on another private screen and scan in **Telegram → Settings → Devices → Link Desktop Device**.
 6. Select **Choose chats**, then **Watch** for each authorized source. Select **OCR** alongside Watch to read eligible screenshots. Confirm the permissions and start monitoring. The app tests the English OCR engine before activating it. Refresh after a minute. Check that the status is **Connected** and the expected chats were found.
 7. **For background operation, disable Web address in the app's Settings and restart the app.** FadeHost can put free web apps to sleep. Workers without an address stay running. Check the app console for **Background mode. No web listener.** followed by **Personal reader connected**. Closing the dashboard alone does not disable the web address. If it still announces dashboard mode, check the web address switch and restart. Do not add a keep-alive service.
 8. Test with a new, permitted incoming screenshot in a selected chat. An outgoing test from your own account is skipped. Check the report and compare numbers with the original.
@@ -34,7 +34,7 @@ This branch runs a personal Telegram reader in a single FadeHost **Free** app. Y
 | `WATCH_ADMIN_KEY` | New random password of at least 32 printable ASCII characters. Use 40 or more. |
 | `TELEGRAM_API_ID` | Your numeric app ID |
 | `TELEGRAM_API_HASH` | Your private Telegram API hash |
-| `WATCH_PHONE` | Optional phone login. Include the country code with a leading plus and no spaces. Omit for QR. |
+| `WATCH_PHONE` | Leave unset to enter your number on the dashboard or use QR. Setting a number here restricts sign-in to that number. |
 
 The host supplies `APP_URL` while web access is enabled. Do not set it manually. The host also supplies `PORT`. Do not commit a configuration file with credentials.
 

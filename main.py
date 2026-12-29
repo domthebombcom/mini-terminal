@@ -88,7 +88,7 @@ def main():
     app = cloud.create_app(cloud.Console())
     if dashboard:
         print(
-            "Owner dashboard enabled. Disable Web address after setup and restart for background mode.",
+            "Owner dashboard enabled. Phone sign-in available. Disable Web address after setup and restart for background mode.",
             flush=True,
         )
         uvicorn.run(

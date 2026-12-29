@@ -38,7 +38,9 @@ class FakeClient:
         self.disconnect = AsyncMock()
         self.is_user_authorized = AsyncMock(return_value=False)
         self.get_me = AsyncMock(return_value=Obj(id=UID, bot=False))
-        self.send_code_request = AsyncMock(return_value=Obj(phone_code_hash="mock"))
+        self.send_code_request = AsyncMock(
+            return_value=types.auth.SentCode(types.auth.SentCodeTypeApp(5), "mock")
+        )
         self.sign_in = AsyncMock()
         self.qr_login = AsyncMock(return_value=Obj(url="mock-qr", wait=AsyncMock()))
 
@@ -251,6 +253,139 @@ class CloudTest(unittest.IsolatedAsyncioTestCase):
             self.assertRaises(cloud.SetupError),
         ):
             auth.load()
+
+    async def test_owner_phone_entry_with_unusual_hash_and_two_step(self):
+        os.environ["TELEGRAM_API_HASH"] = "a" * 26
+        typed = "+1 (202) 555‑0198"
+        phone = "+12025550198"
+        self.assertNotIn('type="tel"', (await self.web.get("/")).text)
+        response = await self.web.post("/", data={"action": "phone", "value": typed})
+        self.assertEqual(response.status_code, 403)
+        await self.unlock()
+        page = (await self.web.get("/")).text
+        self.assertLess(page.index("Send login code"), page.index("Show sign-in QR"))
+        entry = next(f for f in page.split("</form>") if "Send login code" in f)
+        for token in (
+            'name="action" value="phone"',
+            'type="tel" name="value"',
+            'name="confirm_hash"',
+        ):
+            self.assertIn(token, entry)
+        await self.post("phone", value=typed)
+        self.fake.connect.assert_not_awaited()
+        await self.post("phone", value=typed, confirm_hash="yes")
+        await self.post("phone", value="+12025550120", confirm_hash="yes")
+        self.fake.send_code_request.assert_awaited_once_with(phone)
+        self.fake.qr_login.assert_not_awaited()
+        page = (await self.web.get("/")).text
+        self.assertIn("verified Telegram chat", page)
+        self.assertIn('autocomplete="one-time-code"', page)
+        for token in [typed, phone, "mock", "confirm_hash"]:
+            self.assertNotIn(token, page)
+        self.fake.sign_in.side_effect = [
+            errors.PhoneCodeInvalidError(request=None),
+            errors.SessionPasswordNeededError(request=None),
+            None,
+        ]
+        await self.post("code", value="99999")
+        self.assertIn("Incorrect code", (await self.web.get("/")).text)
+        await self.post("code", value="01234", phone="+12025550120")
+        self.fake.sign_in.assert_awaited_with(
+            phone=phone, code="01234", phone_code_hash="mock"
+        )
+        self.assertEqual(self.c.auth.stage, "password")
+        self.assertFalse(self.c.auth.phone or self.c.auth.code_hash)
+        await self.post("password", value="synthetic-password")
+        self.assertEqual(auth.load().user_id, UID)
+        record = auth.vault().get_password(auth.SERVICE, auth.ACCOUNT)
+        for token in [phone, typed, "01234", "synthetic-password", "mock"]:
+            self.assertNotIn(token, record)
+        self.assertFalse(os.environ["WATCH_PHONE"])
+
+    async def test_only_valid_owner_phone_requests_may_connect(self):
+        await self.unlock()
+        for value in (
+            "",
+            "2025550198",
+            "+1202555",
+            "+1abc2025550198",
+            "+0 1234567",
+            "+1234567890123456",
+            "+44+123456",
+            ["+12025550121", "+12025550120"],
+        ):
+            await self.post("phone", value=value)
+            self.assertIn("Send login code", (await self.web.get("/")).text)
+        with patch.dict(os.environ, {"WATCH_PHONE": "+12025550198"}):
+            page = (await self.web.get("/")).text
+            self.assertNotIn('type="tel"', page)
+            self.assertNotIn("Show sign-in QR", page)
+            self.assertNotIn("+12025550198", page)
+            await self.post("phone", value="+12025550120")
+            await self.post("qr")
+        self.fake.connect.assert_not_awaited()
+
+    async def test_sms_cleanup_and_throttle(self):
+        await self.unlock()
+        self.fake.send_code_request.return_value = types.auth.SentCode(
+            types.auth.SentCodeTypeSms(5), "private-token"
+        )
+        await self.post("phone", value="+44 7700 900123")
+        self.assertIn("text messages", (await self.web.get("/")).text)
+        await self.post("cancel")
+        self.assertFalse(
+            self.c.auth.phone or self.c.auth.code_hash or self.c.auth.client
+        )
+        await self.post("phone", value="+44 7700 900123")
+        self.fake.send_code_request.assert_awaited_once()
+        self.assertIn("Wait ", (await self.web.get("/")).text)
+        self.c.auth.next_start = 0
+        await self.post("phone", value="+44 7700 900123")
+        await self.post("lock")
+        self.assertFalse(
+            self.c.auth.phone or self.c.auth.code_hash or self.c.auth.client
+        )
+        self.assertFalse(cloud.signed_in())
+
+    async def test_unsupported_delivery_or_bad_credentials_never_show_a_code_prompt(
+        self,
+    ):
+        await self.unlock()
+        for outcome, message in [
+            (
+                types.auth.SentCodePaymentRequired(
+                    "test", "mock", "a", "b", 1, "USD", 1
+                ),
+                "No payment",
+            ),
+            (
+                types.auth.SentCode(
+                    types.auth.SentCodeTypeSetUpEmailRequired(), "mock"
+                ),
+                "does not support",
+            ),
+            (errors.ApiIdInvalidError(request=None), "Telegram rejected"),
+            (errors.PhoneNumberInvalidError(request=None), "country code"),
+        ]:
+            self.c.auth.next_start = 0
+            self.fake.send_code_request.side_effect = [outcome]
+            await self.post("phone", value="+12025550198")
+            page = (await self.web.get("/")).text
+            self.assertIn(message, page)
+            self.assertNotIn("One-time code", page)
+            self.assertNotIn("12025550198", page)
+            self.assertFalse(
+                self.c.auth.phone or self.c.auth.client or cloud.signed_in()
+            )
+
+    async def test_expired_pending_code_does_not_create_session(self):
+        await self.unlock()
+        await self.post("phone", value="+12025550198")
+        self.c.auth.deadline = 0
+        await self.post("code", value="01234")
+        self.fake.sign_in.assert_not_awaited()
+        self.assertFalse(self.c.auth.phone or self.c.auth.client or cloud.signed_in())
+        self.assertIn("expired", (await self.web.get("/")).text)
 
     async def test_qr_selection_resume_lock_and_pause(self):
         await self.unlock()

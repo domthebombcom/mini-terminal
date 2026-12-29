@@ -30,6 +30,9 @@ border-radius:8px;margin:14px 0}.row{display:flex;align-items:center;gap:12px;fl
 .entry{display:grid;grid-template-columns:minmax(0,1fr) 62px 58px;align-items:center;gap:6px;padding:8px 0;
 border-top:1px solid #e8eeeb;overflow-wrap:anywhere}.entry label{text-align:center;margin:4px 0}
 img{display:block;max-width:100%;width:290px;margin:auto}code{overflow-wrap:anywhere}
+details{border-top:1px solid #d6e0dc;padding-top:16px;margin-top:20px}
+summary{cursor:pointer;color:#12674b;font-weight:600}details form{margin-top:12px}
+aside label:last-child{margin-bottom:0}
 """
 
 
@@ -93,13 +96,23 @@ def setup_help():
     )
 
 
-def signin(csrf, stage, image, phone, *, check_hash=False):
+def signin(csrf, stage, image, phone, *, check_hash=False, hint=""):
     head = "<h1>Link your Telegram account</h1><article>"
     if stage == "code":
-        body = "<p>Telegram sent a login code for the number you configured on this server. Use it only on your own deployment.</p>"
-        body += form(csrf, "code", "Verify", secret("value", "One-time code"))
+        body = f"<h2>Enter your login code</h2><p>{e(hint)}</p>"
+        body += (
+            "<p>Return to this tab. Enter the code only here and keep it private.</p>"
+        )
+        body += form(
+            csrf,
+            "code",
+            "Verify",
+            '<label>One-time code<input type="password" name="value" required '
+            'maxlength="200" autocomplete="one-time-code" autocapitalize="none" spellcheck="false"></label>',
+        )
     elif stage == "password":
-        body = form(
+        body = "<h2>Two-step verification</h2><p>Telegram requires the password you set for two-step verification.</p>"
+        body += form(
             csrf,
             "password",
             "Complete sign-in",
@@ -112,22 +125,30 @@ def signin(csrf, stage, image, phone, *, check_hash=False):
             + form(csrf, "check", "Check connection")
         )
     else:
-        body = "<p>This server will hold a full Telegram user session. Continue only on your own private deployment. Never share a QR, code or password with anyone.</p>"
+        body = "<h2>Sign in by phone</h2><p>Signing in gives this server a full Telegram session. Only continue on your own private deployment.</p>"
         confirm = ""
         if check_hash:
             confirm = (
-                "<aside>The saved hash looks different from the usual 32 hexadecimal characters. "
-                "Compare it with the complete <b>App api_hash</b> in "
-                '<a href="https://my.telegram.org/apps" target="_blank" rel="noreferrer">Telegram API development tools</a>. '
-                "If it differs, correct TELEGRAM_API_HASH in FadeHost before continuing."
+                "<aside>The saved app hash has an unusual format. Check it against the complete "
+                '<b>App api_hash</b> in <a href="https://my.telegram.org/apps" target="_blank" rel="noreferrer">Telegram API development tools</a>. '
+                "If different, correct TELEGRAM_API_HASH in FadeHost first."
                 '<label><input type="checkbox" name="confirm_hash" value="yes" required> '
                 "I checked the saved hash and want Telegram to verify these app credentials.</label></aside>"
             )
         if phone:
             body += form(csrf, "phone", "Send a code to my configured number", confirm)
         else:
-            body += form(csrf, "qr", "Show sign-in QR", confirm)
-            body += "<p>On one phone only? Set WATCH_PHONE in server settings with your country code to enable phone login instead.</p>"
+            number = (
+                '<label>Telegram phone number<input type="tel" name="value" '
+                'autocomplete="tel" inputmode="tel" placeholder="+1 202 555 0123" '
+                'maxlength="48" aria-describedby="phone-help" required></label>'
+                '<small id="phone-help">Include + and your country code. For the US, enter +1 and your ten-digit number.</small>'
+            )
+            body += form(csrf, "phone", "Send login code", number + confirm)
+            body += "<p><small>Telegram may deliver your code inside the Telegram app. Never share your code or password.</small></p>"
+            body += "<details><summary>Use a QR code instead</summary>"
+            body += form(csrf, "qr", "Show sign-in QR", confirm, subtle=True)
+            body += "</details>"
     if stage:
         body += "<br>" + form(csrf, "cancel", "Cancel sign-in", subtle=True)
     return head + body + "</article>"
