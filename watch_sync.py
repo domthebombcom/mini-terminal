@@ -94,7 +94,11 @@ async def photo_job(client, archive, d, row, cfg):
             if not permitted(d, m, cfg["user"]):
                 archive.erase(cid, mid)
                 return
-            if not wanted(cfg, m):
+            permission = archive.history_permission(cid, mid)
+            if permission is False:
+                archive.finish(row, "OCR off")
+                return
+            if not wanted(cfg, m) and permission is not True:
                 archive.finish(row, "outside window")
                 return
             archive.ingest(cfg["user"], d, m, cfg["ocr"])

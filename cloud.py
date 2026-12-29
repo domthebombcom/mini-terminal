@@ -29,6 +29,7 @@ import bot_watch
 import cloud_view as ui
 import inbox_auth as auth
 from cloud_vault import CloudVault, admin_secret
+from history_picker import Picker
 from inbox import SECURITY_CHAT, SetupError, dialogs, failure
 from watch_ocr import check_engine
 from watch_store import (
@@ -36,6 +37,7 @@ from watch_store import (
     ROOT,
     STATUS,
     Archive,
+    dashboard_counts,
     directory,
     folder,
     now,
@@ -362,12 +364,14 @@ class Console:
         self.lock = asyncio.Lock()
         self.worker = Watcher()
         self.auth = Authorization()
+        self.history = None
         self.token = self.csrf = self.notice = ""
         self.expiry = 0
         self.attempts = deque(maxlen=10)
 
     async def expire(self):
         self.token = self.csrf = self.notice = ""
+        self.history = None
         self.worker.reset_choices()
         await self.auth.close()
 
@@ -398,12 +402,16 @@ class Console:
         else:
             uid = active_account().user_id
             cfg = settings(uid) if CONFIG.exists() else {}
-            if self.worker.options:
+            if self.history and self.history.uid == uid and not bot_mode():
+                body = ui.history(self.csrf, self.history)
+            elif self.worker.options:
                 body = ui.choices(
                     self.csrf, self.worker.options, cfg, self.worker.round, bot_mode()
                 )
             else:
                 status = json.loads(STATUS.read_text()) if STATUS.exists() else {}
+                if cfg and not bot_mode() and os.getenv("MINI_LIVE_ONLY") == "1":
+                    status = dashboard_counts(directory(uid), status)
                 body = ui.dashboard(
                     self.csrf,
                     status,
@@ -474,9 +482,21 @@ class Console:
                 raise
             return
         account = active_account()
-        if action == "choose":
+        if action in {"history", "preview", "older", "save_history"}:
+            if bot_mode() or os.getenv("MINI_LIVE_ONLY") != "1":
+                raise SetupError("History requires a personal live reader.")
+            if action == "history":
+                self.worker.reset_choices()
+                self.history = await Picker.open(account)
+            elif self.history:
+                self.notice = await self.history.act(account, action, fields)
+            else:
+                raise SetupError("Open Import history again.")
+        elif action == "choose":
+            self.history = None
             await self.worker.select(account)
         elif action == "back":
+            self.history = None
             self.worker.reset_choices()
         elif action == "start":
             await self.worker.configure(account, fields)

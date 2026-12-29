@@ -44,6 +44,15 @@ The dashboard can start while Telegram settings need correction. Unlock it first
 
 If the saved hash looks unusual, compare it privately with the entire **App api_hash** at [Telegram API development tools](https://my.telegram.org/apps). Use the ID from that same application. The reader trims outer whitespace and never guesses missing characters. Only confirm the warning if the two values match their originals. Confirmation allows a sign-in request to Telegram. Linking the account still requires Telegram authorization. If Telegram rejects the credentials, fix them in FadeHost under **Settings → Environment variables** and save. Do not send your credentials in chat.
 
+## Review earlier posts on your phone
+
+1. Unlock the personal dashboard and choose **Import history**. Only currently watched, eligible broadcast channels appear. Choose a channel and optionally set **Through date** to the last day you want to see in Eastern time.
+2. Tap **Review posts**. The app requests one page of up to 20 posts for you to read. Tap **View original** to check a photo or full text in Telegram. No posts are preselected. Previews are temporary and leave the app's memory on return to the dashboard, lock or expiry.
+3. Check the posts you want to keep, then tap **Import selected** before changing pages. Photo OCR requires a channel already enabled for OCR and a separate permission checkbox for these posts. Otherwise only captions, metadata and links are saved. Image files are never archived. The OCR queue runs while monitoring is active.
+4. Use **Older posts** for another page or **Change channel or date** for a different starting point. Select **Dashboard** to see live and imported counts and download monthly reports. The detailed CSV labels earlier selections as `manual history` in the `capture` column. Post dates remain the original publication dates. A later edit is not evidence of what the post said at publication.
+
+This screen never runs in the background. It uses your existing Telegram session, with no forwarding or separate sign-in. Protected, disappearing, outgoing and unavailable posts are excluded. Saving rechecks access and skips changed or previously archived posts, including observed deletions. Manual imports leave the watch list, live start time and pause setting alone. Capture is limited to the history Telegram lets you view.
+
 ## View reports, change chats or stop
 
 Temporarily enable Web address, restart the app and use the assigned HTTPS dashboard. Sessions lock after 20 minutes. Select **Daily summary** or **Messages & OCR** for monthly, Excel-compatible CSVs. **Pause** stops collection. **Choose chats** replaces the selection and requires you to reconfirm OCR. Old files remain private to the hosting account. When done, disable the web address and restart to resume background operation. A restart can cause a short gap.

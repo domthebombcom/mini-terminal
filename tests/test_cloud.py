@@ -1,6 +1,8 @@
 """Synthetic Telegram data only. Exercise the browser endpoints without calling Telegram."""
 
 import asyncio
+import csv
+import io
 import json
 import os
 import re
@@ -14,7 +16,7 @@ from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, patch
 
 import httpx
-from telethon import errors, types, utils
+from telethon import errors, functions, types, utils
 
 import cloud
 import cloud_vault
@@ -44,8 +46,11 @@ class FakeClient:
         self.sign_in = AsyncMock()
         self.qr_login = AsyncMock(return_value=Obj(url="mock-qr", wait=AsyncMock()))
 
+    async def __call__(self, request):
+        return await self.request(request)
+
     async def iter_dialogs(self, **kwargs):
-        yield CHAT
+        yield getattr(self, "dialog", CHAT)
         yield Obj(id=4, name="excluded", entity=Obj(noforwards=True))
         yield Obj(id=UID, name="self", entity=Obj())
 
@@ -729,3 +734,186 @@ class CloudTest(unittest.IsolatedAsyncioTestCase):
         await listener.on_message(Obj(chat_id=CID, message=item))
         self.assertEqual(archive.current(CID, 5)["caption"], "Test +4")
         self.assertEqual(archive.cursor(CID), (0, 0, 0))
+
+    def past(self, mid, text="Example", **kwargs):
+        return types.Message(
+            id=mid,
+            peer_id=kwargs.pop("peer_id", PEER),
+            date=datetime(2025, 3, 10, 3, 59, tzinfo=UTC),
+            message=text,
+            post=True,
+            **kwargs,
+        )
+
+    async def open_history(self, messages, *, ocr=False):
+        os.environ["MINI_LIVE_ONLY"] = "1"
+        self.save()
+        self.cfg = dict(
+            CFG, since="2025-08-01T00:00:00+00:00", ocr=[CID] if ocr else []
+        )
+        db.write_json(db.CONFIG, self.cfg)
+        self.fake.dialog = Obj(
+            id=CID,
+            name=CHAT.name,
+            entity=Obj(broadcast=True),
+            input_entity=types.InputPeerChannel(769, 123),
+            is_user=False,
+        )
+        self.fake.request = AsyncMock(return_value=Obj(messages=messages))
+        self.fake.get_messages = AsyncMock(return_value=messages)
+        self.fake.download_media = AsyncMock()
+        await self.unlock()
+        self.assertIn("Import history", (await self.web.get("/")).text)
+        await self.post("history")
+        self.assertNotIn("<script>", (await self.web.get("/")).text)
+        self.fake.request.assert_not_awaited()
+        await self.post(
+            "preview", page=self.c.history.token, channel=str(CID), through="2025-03-09"
+        )
+        self.fake.request.assert_awaited_once()
+        request = self.fake.request.await_args.args[0]
+        self.assertIsInstance(request, functions.messages.GetHistoryRequest)
+        self.assertEqual(request.limit, 20)
+        self.assertEqual(request.offset_date, datetime(2025, 3, 10, 4, tzinfo=UTC))
+        self.assertEqual(utils.get_peer_id(request.peer), CID)
+        self.assertIn("Import selected", (await self.web.get("/")).text)
+        return self.c.history.token
+
+    async def test_owner_chooses_only_previewed_rows_and_keeps_original_time(self):
+        first = self.past(65, "=1+2 <script>demo</script>")
+        token = await self.open_history([first, self.past(64, "unselected")])
+        html = (await self.web.get("/")).text
+        self.assertNotIn("<script>", html)
+        self.assertIn("https://t.me/c/769/65", html)
+        self.assertFalse((db.directory(UID) / "watch.sqlite3").exists())
+        await self.post("save_history", page=token, post="65")
+        self.assertIn("Imported 1 of 1", (await self.web.get("/")).text)
+        self.fake.get_messages.assert_awaited_once_with(
+            self.fake.dialog.input_entity, ids=[65]
+        )
+        await self.post("save_history", page=token, post="64")
+        self.assertIn("expired", (await self.web.get("/")).text)
+        report = (await self.web.get("/posts/2025-03.csv")).text.lstrip("\ufeff")
+        rows = list(csv.DictReader(io.StringIO(report)))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["posted_ET"], "2025-03-09T23:59:00-04:00")
+        self.assertEqual(rows[0]["capture"], "manual history")
+        self.assertEqual(rows[0]["message_id"], "65")
+        self.assertTrue(rows[0]["caption"].startswith("'="))
+        self.assertEqual(json.loads(db.CONFIG.read_text()), self.cfg)
+        await self.post("back")
+        self.assertIn("0 live · 1 imported", (await self.web.get("/")).text)
+        await self.post("history")
+        await self.post("lock")
+        self.assertIsNone(self.c.history)
+        self.assertEqual((await self.web.get("/posts/2025-03.csv")).status_code, 403)
+
+    async def test_history_protected_private_outgoing_and_removed_selection(self):
+        token = await self.open_history(
+            [
+                self.past(8),
+                self.past(7, "protected caption", noforwards=True),
+                self.past(6, "mine", out=True),
+                self.past(5, peer_id=types.PeerUser(123)),
+                self.past(4, ttl_period=10),
+                self.past(3, entities=[types.MessageEntitySpoiler(0, 4)]),
+                self.past(2, peer_id=types.PeerChannel(44)),
+                types.MessageEmpty(id=1, peer_id=PEER),
+            ]
+        )
+        self.assertEqual(list(self.c.history.items), [8])
+        self.assertNotIn("protected caption", (await self.web.get("/")).text)
+        await self.post("save_history", page=token, post="7")
+        self.fake.dialog.entity.noforwards = True
+        await self.post("save_history", page=token, post="8")
+        self.assertIn("protected", (await self.web.get("/")).text)
+        self.fake.dialog.entity.noforwards = False
+        db.write_json(db.CONFIG, dict(self.cfg, chats=[-12]))
+        await self.post("save_history", page=token, post="8")
+        self.fake.get_messages.assert_not_awaited()
+        self.assertFalse(db.directory(UID).exists())
+
+    async def test_import_never_overwrites_live_edits_or_deletions(self):
+        msgs = [self.past(mid) for mid in [12, 11, 10, 9, 8]]
+        token = await self.open_history(msgs)
+        a = db.Archive(db.directory(UID))
+        self.addCleanup(a.close)
+        a.ingest(UID, self.fake.dialog, self.past(11, "already live"), [])
+        a.erase(CID, 10)
+        self.fake.get_messages.return_value = [
+            msgs[0],
+            msgs[1],
+            msgs[2],
+            self.past(9, "new edit"),
+            None,
+        ]
+        await self.post("save_history", page=token, post=["12", "11", "10", "9", "8"])
+        self.assertIn("Imported 1 of 5", (await self.web.get("/")).text)
+        self.assertEqual(a.current(CID, 11)["caption"], "already live")
+        self.assertIsNone(a.history_permission(CID, 11))
+        self.assertEqual(a.counts(), {"text or other": 2})
+        self.assertEqual(a.cursor(CID), (0, 0, 0))
+        await self.post("history")
+        await self.post("preview", page=self.c.history.token, channel=str(CID))
+        await self.post("save_history", page=self.c.history.token, post="12")
+        self.assertIn("Imported 0 of 1", (await self.web.get("/")).text)
+        self.assertEqual(a.counts(), {"text or other": 2})
+
+    async def test_older_page_is_manually_requested_and_bound_to_source(self):
+        token = await self.open_history([self.past(mid) for mid in range(40, 20, -1)])
+        await self.web.get("/")
+        self.fake.request.assert_awaited_once()
+        self.fake.request.return_value = Obj(messages=[self.past(19)])
+        await self.post("older", page=token)
+        self.assertEqual(self.fake.request.await_count, 2)
+        self.assertEqual(self.fake.request.await_args.args[0].offset_id, 21)
+        self.assertEqual(list(self.c.history.items), [19])
+        await self.post("save_history", page=token, post="40")
+        self.fake.get_messages.assert_not_awaited()
+        await self.post("back")
+        self.assertIsNone(self.c.history)
+        await self.post("history")
+        await self.post("preview", page=self.c.history.token, channel="-44")
+        self.assertEqual(self.fake.request.await_count, 2)
+
+    async def test_historical_photos_require_both_permissions(self):
+        def photo(i):
+            return self.past(
+                i, media=types.MessageMediaPhoto(photo=types.PhotoEmpty(id=i))
+            )
+
+        token = await self.open_history([photo(15), photo(14)], ocr=True)
+        await self.post("save_history", page=token, post="15")
+        await self.post(
+            "save_history", page=self.c.history.token, post="14", photo_permission="yes"
+        )
+        self.fake.download_media.assert_not_awaited()
+        a = db.Archive(db.directory(UID))
+        self.addCleanup(a.close)
+        a.reconcile(self.cfg)
+        self.assertEqual(a.counts(), {"OCR off": 1, "queued": 1})
+        job = a.pending([CID])
+        self.assertEqual(job["message_id"], 14)
+        self.fake.get_messages.return_value = photo(14)
+
+        async def download(message, file):
+            file.write(b"fake")
+
+        self.fake.download_media.side_effect = download
+        with patch.object(
+            watch_sync, "recognize", return_value={"state": "read", "text": "Demo"}
+        ):
+            await watch_sync.photo_job(self.fake, a, self.fake.dialog, job, self.cfg)
+        self.assertEqual(a.current(CID, 14)["photo_text"], "Demo")
+        self.assertEqual(a.current(CID, 15)["image_status"], "OCR off")
+        self.fake.download_media.assert_awaited_once()
+
+    async def test_history_unavailable_without_watch_and_photo_allowlist(self):
+        token = await self.open_history([self.past(4)])
+        await self.post("save_history", page=token, post="4", photo_permission="yes")
+        self.fake.get_messages.assert_not_awaited()
+        await self.post("back")
+        os.environ["MINI_LIVE_ONLY"] = "0"
+        await self.post("history")
+        self.assertIsNone(self.c.history)
+        self.assertNotIn("Import history", (await self.web.get("/")).text)

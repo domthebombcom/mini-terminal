@@ -7,7 +7,7 @@ import re
 import sqlite3
 import tempfile
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -53,6 +53,7 @@ FIELDS = [
     "revision_seen_UTC",
     "state",
     "type",
+    "capture",
 ]
 
 
@@ -273,6 +274,10 @@ CREATE TABLE IF NOT EXISTS cursors(chat_id INTEGER PRIMARY KEY, hi INTEGER, lo I
 CREATE TABLE IF NOT EXISTS dirty(month TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS control(id INTEGER PRIMARY KEY, resume_at REAL);
 CREATE TABLE IF NOT EXISTS erased(chat_id INTEGER, message_id INTEGER, PRIMARY KEY(chat_id,message_id));
+CREATE TABLE IF NOT EXISTS history_imports(
+ chat_id INTEGER, message_id INTEGER, allow_ocr INTEGER NOT NULL,
+ PRIMARY KEY(chat_id,message_id)
+);
 """
 
 
@@ -308,12 +313,22 @@ class Archive:
                 )
                 self.touch(prev["posted_ET"])
 
-    def ingest(self, uid, d, m, ocr):
+    def history_permission(self, cid, mid):
+        """None for normal captures, otherwise the owner's decision at import."""
+        row = self.db.execute(
+            "SELECT allow_ocr FROM history_imports WHERE chat_id=? AND message_id=?",
+            (cid, mid),
+        ).fetchone()
+        return bool(row[0]) if row else None
+
+    def ingest(self, uid, d, m, ocr, *, historical=False):
         cid = d.id
         if not m or getattr(m, "chat_id", None) != cid or not getattr(m, "id", None):
             return
         mid = m.id
         prev = self.current(cid, mid)
+        if historical and prev:
+            return
         if not permitted(d, m, uid):
             if prev:
                 self.erase(cid, mid)
@@ -326,6 +341,8 @@ class Archive:
         edit = utc(m.edit_date).isoformat(timespec="seconds") if m.edit_date else ""
         media = media_id(m)
         fp = json.dumps([x["text"], x["type"], media], ensure_ascii=False)
+        if prev and self.history_permission(cid, mid) is False:
+            ocr = ()
         status = image_status(d, m, ocr)
         with self.db:
             if prev:
@@ -374,6 +391,12 @@ class Archive:
                 ),
             )
             self.touch(x["received_et"])
+            if historical:
+                self.db.execute(
+                    "INSERT INTO history_imports VALUES(?,?,?)",
+                    (cid, mid, int(cid in ocr)),
+                )
+        return True
 
     def reconcile(self, cfg):
         with self.db:
@@ -383,6 +406,11 @@ class Archive:
                 eligible = """state='current' AND chat_id=:cid
                     AND image_status IN ('OCR off','queued','retry','outside window')"""
                 target = """CASE WHEN :disabled THEN 'OCR off'
+                    WHEN EXISTS(SELECT 1 FROM history_imports h WHERE h.chat_id=posts.chat_id
+                      AND h.message_id=posts.message_id AND h.allow_ocr=0) THEN 'OCR off'
+                    WHEN EXISTS(SELECT 1 FROM history_imports h WHERE h.chat_id=posts.chat_id
+                      AND h.message_id=posts.message_id) THEN
+                      CASE WHEN image_status='retry' THEN 'retry' ELSE 'queued' END
                     WHEN julianday(posted_ET) < julianday(:since) THEN 'outside window'
                     WHEN image_status='retry' THEN 'retry' ELSE 'queued' END"""
                 params = {
@@ -455,7 +483,10 @@ class Archive:
                 out = csv.writer(f)
                 out.writerow(FIELDS)
                 for row in self.db.execute(
-                    "SELECT * FROM posts WHERE substr(posted_ET,1,7)=? ORDER BY posted_ET DESC,seq DESC",
+                    """SELECT posts.*, CASE WHEN h.chat_id IS NULL THEN 'watch'
+                       ELSE 'manual history' END AS capture FROM posts
+                       LEFT JOIN history_imports h USING(chat_id,message_id)
+                       WHERE substr(posted_ET,1,7)=? ORDER BY posted_ET DESC,seq DESC""",
                     (month,),
                 ):
                     obj = review(row)
@@ -472,6 +503,30 @@ class Archive:
                 "SELECT image_status,count(*) FROM posts WHERE state='current' GROUP BY image_status"
             )
         }
+
+
+def dashboard_counts(root, status):
+    """Read the current snapshot even if live intake is paused between heartbeats."""
+    path = root / "watch.sqlite3"
+    if not path.is_file() or path.is_symlink():
+        return status
+    with closing(
+        sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=2)
+    ) as db:
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_imports'"
+        ).fetchone():
+            return status
+        rows = db.execute(
+            """SELECT image_status,count(*),count(h.chat_id) FROM posts
+               LEFT JOIN history_imports h USING(chat_id,message_id)
+               WHERE state='current' GROUP BY image_status"""
+        ).fetchall()
+    return {
+        **status,
+        "archive": {k or "text or other": n for k, n, _ in rows},
+        "imported": sum(n for _, _, n in rows),
+    }
 
 
 def queue_page(uid, cid, before=0, limit=30):

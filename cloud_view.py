@@ -7,6 +7,8 @@ from pathlib import Path
 
 from starlette.responses import HTMLResponse
 
+from inbox import EASTERN
+
 
 def e(value):
     return html.escape(str(value), quote=True)
@@ -33,6 +35,8 @@ img{display:block;max-width:100%;width:290px;margin:auto}code{overflow-wrap:anyw
 details{border-top:1px solid #d6e0dc;padding-top:16px;margin-top:20px}
 summary{cursor:pointer;color:#12674b;font-weight:600}details form{margin-top:12px}
 aside label:last-child{margin-bottom:0}
+.post{border-top:1px solid #d6e0dc;padding:12px 0;overflow-wrap:anywhere}
+.post span{display:block;white-space:pre-wrap;margin:6px 0}
 """
 
 
@@ -179,7 +183,7 @@ def choices(csrf, dialogs, config, nonce, bot=False):
     if bot or os.getenv("MINI_LIVE_ONLY") == "1":
         fields = (
             fields[: fields.index("<label>Days of history")]
-            + '<input type="hidden" name="days" value="0"><p>This service receives eligible new messages only. No personal history is imported.</p>'
+            + '<input type="hidden" name="days" value="0"><p>Monitoring captures eligible new messages only. It does not automatically import older posts.</p>'
             + fields[fields.index('<p><a href="https://telegram.org') :]
         )
     return (
@@ -189,6 +193,55 @@ def choices(csrf, dialogs, config, nonce, bot=False):
         + form(csrf, "back", "Cancel", subtle=True)
         + "</article>"
     )
+
+
+def history(csrf, picker):
+    page = f'<input type="hidden" name="page" value="{e(picker.token)}">'
+    body = "<h1>Import history</h1>"
+    if picker.channel is None:
+        body += "<p>Choose a watched channel to review up to 20 posts. Only the posts you check and save enter your monthly reports.</p>"
+        for cid, name in picker.names.items():
+            fields = page + f'<input type="hidden" name="channel" value="{cid}">'
+            fields += '<label>Through date · Eastern time<input type="date" name="through"></label><p><small>Leave blank for the latest posts.</small></p>'
+            body += (
+                f'<article><h2 dir="auto">{e(name)}</h2>'
+                + form(csrf, "preview", "Review posts", fields)
+                + "</article>"
+            )
+    else:
+        body += f'<article><h2 dir="auto">{e(picker.names[picker.channel])}</h2>'
+        if picker.items:
+            fields = (
+                page
+                + "<p>Choose posts to save. Times are Eastern. Previously saved posts are skipped.</p>"
+            )
+            photos = False
+            for mid, (stamp, edit, media, caption, _, _) in picker.items.items():
+                photos |= media in ("Image", "Photo")
+                date = stamp.astimezone(EASTERN).strftime("%b %d, %Y · %I:%M %p %Z")
+                edit_label = " · edited" if edit else ""
+                preview = caption[:360] + ("…" if len(caption) > 360 else "")
+                link = f"https://t.me/c/{-picker.channel - 10**12}/{mid}"
+                fields += (
+                    f'<div class="post"><label><input type="checkbox" name="post" value="{mid}"> '
+                    f"<b>{e(media)}</b>{edit_label}<br><small>{e(date)}</small>"
+                    f'<span dir="auto">{e(preview)}</span></label>'
+                    f'<a href="{link}" rel="noreferrer" target="_blank">View original #{mid}</a></div>'
+                )
+            if photos and picker.photo_option:
+                fields += '<label><input type="checkbox" name="photo_permission" value="yes"> Read selected photos on this server. I have the required permission and consent for OCR on these posts.</label>'
+            if photos:
+                fields += "<p><small>With OCR off, photos keep their captions and links only. Image files are never archived.</small></p>"
+            body += form(csrf, "save_history", "Import selected", fields)
+        else:
+            body += "<p>No more eligible posts on this page.</p>"
+        body += '</article><div class="row">'
+        if picker.before:
+            body += form(csrf, "older", "Older posts", page, True)
+        body += (
+            form(csrf, "history", "Change channel or date", subtle=True) + "</div><br>"
+        )
+    return body + form(csrf, "back", "Dashboard", subtle=True)
 
 
 def reports(root):
@@ -217,6 +270,8 @@ def dashboard(csrf, status, root, running, free, configured, bot=False):
           <div><small>In queue</small><b>{waiting:,}</b></div></div>
           <p>{status.get("available", 0)} / {status.get("selected", 0)} sources known · {free} MiB free</p>
           <small>Last update {e(status.get("at", "pending"))} UTC</small>"""
+        if "imported" in status:
+            body += f"<p>{sum(counts.values()) - status['imported']:,} live · {status['imported']:,} imported</p>"
         if status.get("issues"):
             body += "<aside>Some sources need attention. Check their availability in Telegram.</aside>"
         body += "</article>"
@@ -229,6 +284,9 @@ def dashboard(csrf, status, root, running, free, configured, bot=False):
             subtle=True,
         )
     body += '<a href="/">Refresh</a></div></article>'
+    if configured and not bot and os.getenv("MINI_LIVE_ONLY") == "1":
+        body += "<article><h2>Earlier posts</h2><p>Review individual channel posts and save them to Excel reports without changing your monitoring settings.</p>"
+        body += form(csrf, "history", "Import history") + "</article>"
     body += "<article><h2>Excel reports</h2>" + reports(root)
     body += "<small>Open a CSV in Excel. Review odds and results against the original posts.</small></article>"
     if bot:
