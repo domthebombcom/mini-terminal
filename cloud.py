@@ -496,12 +496,21 @@ class Console:
             return PlainTextResponse("Use the assigned HTTPS address.", 403)
         fields = {}
         if request.method == "POST":
+            if request.headers.getlist("origin") != ["https://" + domain]:
+                return ui.form_error(
+                    "The browser did not confirm this form came from the dashboard. "
+                    "Open a fresh dashboard page in Safari or Chrome and try again."
+                )
+            types = request.headers.getlist("content-type")
             if (
-                request.headers.get("origin") != "https://" + domain
-                or request.headers.get("content-type", "").split(";")[0]
+                len(types) != 1
+                or types[0].partition(";")[0].strip().lower()
                 != "application/x-www-form-urlencoded"
             ):
-                return PlainTextResponse("Invalid origin or form.", 403)
+                return ui.form_error(
+                    "The browser sent an unsupported form format. "
+                    "Open the dashboard again and use the button on the page."
+                )
             raw = bytearray()
             async with asyncio.timeout(12):
                 async for chunk in request.stream():
@@ -567,7 +576,9 @@ def create_app(console):
         r.headers.update(
             {
                 "Cache-Control": "no-store, private",
-                "Referrer-Policy": "no-referrer",
+                # no-referrer turns the Origin of a native form POST into null.
+                # Preserve it on our own pages only, never on external links.
+                "Referrer-Policy": "same-origin",
                 "X-Frame-Options": "DENY",
                 "X-Content-Type-Options": "nosniff",
                 "Strict-Transport-Security": "max-age=31536000",

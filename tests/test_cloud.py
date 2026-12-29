@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import secrets
 import tempfile
 import unittest
@@ -114,6 +115,81 @@ class CloudTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("HttpOnly", r.headers["set-cookie"])
         self.assertIn("Secure", r.headers["set-cookie"])
         self.assertIn("samesite=strict", r.headers["set-cookie"].lower())
+
+    async def test_fadehost_form_policy_allows_unlock_and_authenticated_posts(self):
+        # Model the Fetch rule for native, same-origin HTML form submissions.
+        # No injected Origin on GET, derive the POST headers from the served page.
+        host = "reader-test.fadehost.app"
+        origin = "https://" + host
+        del os.environ["RAILWAY_PUBLIC_DOMAIN"]
+        os.environ["WATCH_HOST"] = host
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app),
+            base_url=origin,
+            headers={"X-Forwarded-Proto": "https"},
+        ) as browser:
+            page = await browser.get("/")
+            for action in ("unlock", "qr", "check", "lock"):
+                self.assertEqual(page.status_code, 200)
+                self.assertIn(f'name="action" value="{action}"', page.text)
+                self.assertIn('enctype="application/x-www-form-urlencoded"', page.text)
+                policy = page.headers["referrer-policy"]
+                self.assertIn(f'<meta name="referrer" content="{policy}">', page.text)
+                post_origin = "null" if policy == "no-referrer" else origin
+                fields = {"action": action}
+                if action == "unlock":
+                    fields["key"] = self.key
+                else:
+                    fields["csrf"] = re.search(
+                        r'name="csrf" value="([^"]+)"', page.text
+                    )[1]
+                response = await browser.post(
+                    "/",
+                    data=fields,
+                    headers={"Origin": post_origin, "Sec-Fetch-Site": "same-origin"},
+                )
+                self.assertEqual(response.status_code, 303, response.text[:110])
+                self.assertEqual(response.headers["location"], "/")
+                self.assertEqual(policy, "same-origin")
+                self.assertNotIn(self.key, response.text)
+                page = await browser.get("/")
+            self.assertIn("Unlock your dashboard", page.text)
+            self.assertFalse(self.c.token)
+            self.assertTrue(cloud.signed_in())
+
+    async def test_hidden_foreign_and_duplicate_origins_cannot_unlock(self):
+        del self.web.headers["origin"]
+        for origins in ([], ["null"], ["https://elsewhere.invalid"], [ORIGIN, ORIGIN]):
+            headers = [("Origin", o) for o in origins]
+            headers.append(("Sec-Fetch-Site", "same-origin"))
+            r = await self.web.post(
+                "/", data={"action": "unlock", "key": self.key}, headers=headers
+            )
+            self.assertEqual(r.status_code, 403)
+            self.assertIn('href="/">Reopen dashboard', r.text)
+            self.assertNotIn("set-cookie", r.headers)
+            self.assertNotIn(self.key, r.text)
+            self.assertFalse(self.c.token)
+            self.assertFalse(self.c.attempts)
+
+    async def test_form_encoding_normalized_but_wrong_types_still_blocked(self):
+        for mime in ("text/plain", "application/json", "multipart/form-data"):
+            r = await self.web.post(
+                "/",
+                data={"action": "unlock", "key": self.key},
+                headers={"Content-Type": mime},
+            )
+            self.assertEqual(r.status_code, 403)
+            self.assertFalse(self.c.token)
+        r = await self.web.post(
+            "/",
+            data={"action": "unlock", "key": self.key},
+            headers={
+                "Content-Type": "Application/X-Www-Form-Urlencoded ; charset=UTF-8"
+            },
+        )
+        self.assertEqual(r.status_code, 303)
+        self.assertTrue(self.c.token)
 
     async def test_deny_anonymous_bad_origin_bad_host_and_missing_csrf(self):
         self.save()

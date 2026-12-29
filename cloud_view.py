@@ -38,6 +38,7 @@ def page(body, csrf="", notice=""):
     note = f"<aside>{e(notice)}</aside>" if notice else ""
     return HTMLResponse(
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="referrer" content="same-origin">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>Mini Terminal · Private watch</title><style>{STYLE}</style></head>"
         f"<body><main><header><strong>Mini Terminal</strong>{link}</header>"
@@ -49,11 +50,21 @@ def page(body, csrf="", notice=""):
 def form(csrf, action, label, fields="", subtle=False):
     css = "sub" if subtle else "primary"
     return (
-        '<form method="post" action="/" autocomplete="off">'
+        '<form method="post" action="/" enctype="application/x-www-form-urlencoded" autocomplete="off">'
         f'<input type="hidden" name="csrf" value="{e(csrf)}">'
         f'<input type="hidden" name="action" value="{e(action)}">{fields}'
         f'<button class="{css}" type="submit">{e(label)}</button></form>'
     )
+
+
+def form_error(reason):
+    response = page(
+        "<h1>Form wasn’t submitted</h1><article>"
+        f"<p>{e(reason)}</p>"
+        '<a href="/">Reopen dashboard</a></article>'
+    )
+    response.status_code = 403
+    return response
 
 
 def secret(name, label):
@@ -63,6 +74,8 @@ def secret(name, label):
 def locked(notice=""):
     return page(
         "<h1>Private watch</h1><article><h2>Unlock your dashboard</h2>"
+        "<p>Use the private <code>WATCH_ADMIN_KEY</code> saved in FadeHost. "
+        "Keep your Google and Telegram passwords separate.</p>"
         + form("", "unlock", "Unlock", secret("key", "Dashboard key"))
         + "</article>",
         notice=notice,
